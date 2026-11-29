@@ -554,6 +554,38 @@ func (s *signalSession) dispatch(msgType string, signal map[string]interface{}, 
 		s.handleCandidate(signal)
 	case "input", "clipboard", "file_start", "file_chunk", "file_complete":
 		s.handleSocketData(msgType, signal)
+	case "close":
+		s.handleClose()
+	default:
+		if !logInformational(msgType, signal) {
+			s.handleLayered(msgType, signal)
+		}
+	}
+}
+
+// handleClose ends the visit: consent is revoked and every viewer and the
+// capture go.
+func (s *signalSession) handleClose() {
+	s.r.Revoke()
+	s.stateMu.Lock()
+	s.dropAll()
+	s.stopCaptureLocked()
+	s.stateMu.Unlock()
+	s.relay.stop()
+}
+
+// handleLayered passes anything the core does not implement itself to
+// whoever layered it on top -- see Handle.
+func (s *signalSession) handleLayered(msgType string, signal map[string]interface{}) {
+	if h, ok := s.r.handlers[msgType]; ok {
+		h(s.ctx, s.r.id, signal, s.safeWrite)
+	}
+}
+
+// logInformational logs the messages that only report what the viewer is
+// doing, reporting whether msgType was one of them.
+func logInformational(msgType string, signal map[string]interface{}) bool {
+	switch msgType {
 	case "resize", "viewport_size":
 		// Informational signal indicating technician viewport dimensions
 		w, _ := signal["width"].(float64)
@@ -568,20 +600,10 @@ func (s *signalSession) dispatch(msgType string, signal map[string]interface{}, 
 	case "focus_state":
 		focused, _ := signal["focused"].(bool)
 		log.Printf("[AgentStream] Session focus state changed: focused=%s\n", logSafe(fmt.Sprint(focused)))
-	case "close":
-		s.r.Revoke()
-		s.stateMu.Lock()
-		s.dropAll()
-		s.stopCaptureLocked()
-		s.stateMu.Unlock()
-		s.relay.stop()
 	default:
-		// Anything the core does not implement itself belongs to whoever
-		// layered it on top -- see Handle.
-		if h, ok := s.r.handlers[msgType]; ok {
-			h(s.ctx, s.r.id, signal, s.safeWrite)
-		}
+		return false
 	}
+	return true
 }
 
 // --- offers ---
@@ -597,68 +619,79 @@ func (s *signalSession) handleOffer(signal map[string]interface{}, msgKey ed2551
 		})
 		return
 	}
-	sdp, _ := signal["sdp"].(string)
-	viewerID, _ := signal["viewer_id"].(string)
-	offerID, _ := signal["offer_id"].(string)
+	o := viewerOffer{key: msgKey}
+	o.sdp, _ = signal["sdp"].(string)
+	o.viewerID, _ = signal["viewer_id"].(string)
+	o.offerID, _ = signal["offer_id"].(string)
 	s.relay.viewerJoined()
 
-	if s.offerOvertaken(viewerID, offerID) {
+	if s.offerOvertaken(o) {
 		return
 	}
-	if sdp != "" {
-		s.negotiate(viewerID, offerID, sdp, msgKey)
+	if o.sdp != "" {
+		s.negotiate(o)
 	}
 	s.ensureCapture()
 }
 
+// viewerOffer is one viewer's offer: who sent it, which offer it is, the SDP
+// and the key it was signed with, when signatures are required.
+type viewerOffer struct {
+	viewerID string
+	offerID  string
+	sdp      string
+	key      ed25519.PublicKey
+}
+
 // offerOvertaken reports whether the viewer's newer offer was already
 // answered by its peer, so the viewer has abandoned this one.
-func (s *signalSession) offerOvertaken(viewerID, offerID string) bool {
+func (s *signalSession) offerOvertaken(o viewerOffer) bool {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
-	_, negotiated := s.peers[viewerID]
-	return negotiated && olderOffer(offerID, s.peerOffers[viewerID])
+	_, negotiated := s.peers[o.viewerID]
+	return negotiated && olderOffer(o.offerID, s.peerOffers[o.viewerID])
 }
 
 // negotiate answers a viewer's offer with a new peer.
-func (s *signalSession) negotiate(viewerID, offerID, sdp string, msgKey ed25519.PublicKey) {
+func (s *signalSession) negotiate(o viewerOffer) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	if old, ok := s.peers[viewerID]; ok {
+	if old, ok := s.peers[o.viewerID]; ok {
 		// The same viewer negotiating again: a new peer, not a
 		// new visit.
 		_ = old.Close()
-		delete(s.peers, viewerID)
+		delete(s.peers, o.viewerID)
 	}
 	peer, err := webrtc.NewPeerSession(s.r.peerConfig)
 	if err != nil {
 		return
 	}
-	s.peers[viewerID] = peer
-	s.viewerKeys[viewerID] = msgKey
-	s.peerOffers[viewerID] = offerID
-	s.wirePeer(peer, viewerID, offerID, msgKey)
+	s.peers[o.viewerID] = peer
+	s.viewerKeys[o.viewerID] = o.key
+	s.peerOffers[o.viewerID] = o.offerID
+	s.wirePeer(peer, o)
 
 	// A viewer has joined once it has an answer, not before: a negotiation
 	// that fails leaves no peer behind, and ends the visit of a viewer whose
 	// re-offer failed.
-	if !s.answerOffer(peer, viewerID, offerID, sdp) {
+	if !s.answerOffer(peer, o) {
 		_ = peer.Close()
-		s.dropPeer(viewerID, peer)
+		s.dropPeer(o.viewerID, peer)
 		return
 	}
-	for _, c := range s.held.release(viewerID, offerID) {
+	for _, c := range s.held.release(o.viewerID, o.offerID) {
 		_ = s.r.applyCandidate(peer, c)
 	}
-	if !s.present[viewerID] {
-		s.present[viewerID] = true
-		s.events.push(ViewerEvent{ViewerID: viewerID, Kind: ViewerJoined, At: time.Now(), Key: msgKey})
+	if !s.present[o.viewerID] {
+		s.present[o.viewerID] = true
+		s.events.push(ViewerEvent{ViewerID: o.viewerID, Kind: ViewerJoined, At: time.Now(), Key: o.key})
 	}
 }
 
 // wirePeer attaches the video track and the callbacks a viewer's peer needs
 // before its answer is built. Callers hold stateMu.
-func (s *signalSession) wirePeer(peer *webrtc.PeerSession, viewerID, offerID string, msgKey ed25519.PublicKey) {
+func (s *signalSession) wirePeer(peer *webrtc.PeerSession, o viewerOffer) {
+	viewerID := o.viewerID
 	// A viewer that vanishes without a close leaves a
 	// connection that eventually fails.
 	peer.OnConnectionLost(func() {
@@ -693,7 +726,7 @@ func (s *signalSession) wirePeer(peer *webrtc.PeerSession, viewerID, offerID str
 	// The viewer creates the data channels in its offer, so
 	// the handler has to be in place before the answer.
 	peer.OnDataMessage(func(label string, msg []byte) {
-		s.dp.handleChannelMessage(s.ctx, sender{id: viewerID, key: msgKey}, peer, label, msg)
+		s.dp.handleChannelMessage(s.ctx, sender{id: viewerID, key: o.key}, peer, label, msg)
 	})
 
 	peer.OnICECandidate(func(candJSON string) {
@@ -701,7 +734,7 @@ func (s *signalSession) wirePeer(peer *webrtc.PeerSession, viewerID, offerID str
 			Type:      webrtc.SignalCandidate,
 			SessionID: s.r.id,
 			Candidate: candJSON,
-		}, viewerID, offerID, s.signKey, s.r.now())
+		}, viewerID, o.offerID, s.signKey, s.r.now())
 		if err != nil {
 			log.Printf("[AgentStream] not sending ICE candidate to viewer %s: %v\n", logSafe(viewerID), err)
 			return
@@ -711,8 +744,8 @@ func (s *signalSession) wirePeer(peer *webrtc.PeerSession, viewerID, offerID str
 }
 
 // answerOffer builds and sends the answer, reporting whether it went out.
-func (s *signalSession) answerOffer(peer *webrtc.PeerSession, viewerID, offerID, sdp string) bool {
-	answerSDP, err := peer.CreateAnswer(sdp)
+func (s *signalSession) answerOffer(peer *webrtc.PeerSession, o viewerOffer) bool {
+	answerSDP, err := peer.CreateAnswer(o.sdp)
 	if err != nil {
 		log.Printf("[AgentStream] WebRTC answer note (direct WebSocket stream active): %v\n", err)
 		return false
@@ -721,9 +754,9 @@ func (s *signalSession) answerOffer(peer *webrtc.PeerSession, viewerID, offerID,
 		Type:      webrtc.SignalAnswer,
 		SessionID: s.r.id,
 		SDP:       answerSDP,
-	}, viewerID, offerID, s.signKey, s.r.now())
+	}, o.viewerID, o.offerID, s.signKey, s.r.now())
 	if err != nil {
-		log.Printf("[AgentStream] not sending answer to viewer %s: %v\n", logSafe(viewerID), err)
+		log.Printf("[AgentStream] not sending answer to viewer %s: %v\n", logSafe(o.viewerID), err)
 		return false
 	}
 	return s.safeWrite(ansBytes) == nil
@@ -896,13 +929,7 @@ func (f *frameSender) send(frame *screen.Frame) bool {
 	if s.ctx.Err() != nil {
 		return false
 	}
-	if frame == nil || frame.Image == nil {
-		return true
-	}
-	// Consent can be withdrawn mid-session. Capture keeps
-	// running so a fresh Grant resumes at once, but no
-	// frame leaves the machine while it is revoked.
-	if s.r.requireScreenView && !s.r.Granted(PermissionScreenView) {
+	if !f.deliverable(frame) {
 		return true
 	}
 	f.aimInput(frame)
@@ -930,6 +957,17 @@ func (f *frameSender) send(frame *screen.Frame) bool {
 		}
 	}
 	return f.sendJPEG(frame)
+}
+
+// deliverable reports whether the frame may leave the machine at all.
+func (f *frameSender) deliverable(frame *screen.Frame) bool {
+	if frame == nil || frame.Image == nil {
+		return false
+	}
+	// Consent can be withdrawn mid-session. Capture keeps
+	// running so a fresh Grant resumes at once, but no
+	// frame leaves the machine while it is revoked.
+	return !f.s.r.requireScreenView || f.s.r.Granted(PermissionScreenView)
 }
 
 // aimInput points the injector at the monitor being streamed. Bounds is that
