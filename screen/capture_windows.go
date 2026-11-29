@@ -220,21 +220,12 @@ func NewCapturer(config CaptureConfig) (Capturer, error) {
 		config.DisplayIndex = 0
 	}
 
-	cx, _, _ := procGetSystemMetrics.Call(0) // SM_CXSCREEN
-	cy, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
-	w := int(cx)
-	h := int(cy)
+	w, h := primaryScreenSize()
 
 	// If current display resolution is below standard FullHD, attempt to auto-negotiate to 1080p
-	if w < 1920 && w > 0 {
-		if TrySetDisplayResolution(1920, 1080) {
-			cx, _, _ = procGetSystemMetrics.Call(0)
-			cy, _, _ = procGetSystemMetrics.Call(1)
-			w = int(cx)
-			h = int(cy)
-		}
+	if w < 1920 && w > 0 && TrySetDisplayResolution(1920, 1080) {
+		w, h = primaryScreenSize()
 	}
-
 	if w <= 0 {
 		w = 1920
 	}
@@ -247,6 +238,13 @@ func NewCapturer(config CaptureConfig) (Capturer, error) {
 		width:  w,
 		height: h,
 	}, nil
+}
+
+// primaryScreenSize is the primary display's size in pixels.
+func primaryScreenSize() (w, h int) {
+	cx, _, _ := procGetSystemMetrics.Call(0) // SM_CXSCREEN
+	cy, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
+	return int(cx), int(cy)
 }
 
 func (c *windowsCapturer) Displays() ([]Display, error) {
@@ -360,19 +358,14 @@ func (c *windowsCapturer) getActiveDisplayBounds() (image.Rectangle, int) {
 func (c *windowsCapturer) captureLoop(ctx context.Context) {
 	defer close(c.frames)
 
-	interval := time.Second / time.Duration(c.config.TargetFPS)
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(time.Second / time.Duration(c.config.TargetFPS))
 	defer ticker.Stop()
 
-	var bgraBuf []byte
-	var rgbaBuf []byte
-	var currentW, currentH int
-
-	var bmi bitmapInfo
-	bmi.bmiHeader.biSize = uint32(unsafe.Sizeof(bmi.bmiHeader))
-	bmi.bmiHeader.biPlanes = 1
-	bmi.bmiHeader.biBitCount = 32
-	bmi.bmiHeader.biCompression = biRGB
+	g := &dibGrabber{}
+	g.bmi.bmiHeader.biSize = uint32(unsafe.Sizeof(g.bmi.bmiHeader))
+	g.bmi.bmiHeader.biPlanes = 1
+	g.bmi.bmiHeader.biBitCount = 32
+	g.bmi.bmiHeader.biCompression = biRGB
 
 	for {
 		select {
@@ -382,51 +375,66 @@ func (c *windowsCapturer) captureLoop(ctx context.Context) {
 			if !c.running.Load() {
 				return
 			}
-
-			bounds, currentDispIdx := c.getActiveDisplayBounds()
-			w := bounds.Dx()
-			h := bounds.Dy()
-
-			if w != currentW || h != currentH || len(bgraBuf) != w*h*4 {
-				currentW = w
-				currentH = h
-				bgraBuf = make([]byte, w*h*4)
-				rgbaBuf = make([]byte, w*h*4)
-				bmi.bmiHeader.biWidth = int32(w)
-				bmi.bmiHeader.biHeight = -int32(h) // Negative for top-down DIB
-			}
-
-			err := c.captureFrame(bgraBuf, &bmi, bounds.Min.X, bounds.Min.Y, w, h)
-			if err != nil {
-				continue
-			}
-
-			bgraToRGBA(bgraBuf, rgbaBuf, w, h)
-
-			rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-			copy(rgba.Pix, rgbaBuf)
-
-			frame := &Frame{
-				Image: rgba,
-				// The monitor's rectangle in global virtual-desktop
-				// coordinates, not an origin-anchored one: input injection
-				// needs the offset to aim clicks at the monitor being viewed.
-				Bounds:       bounds,
-				DisplayIndex: currentDispIdx,
-				CapturedAt:   time.Now(),
-				SequenceNum:  c.seqNum.Add(1),
-			}
-
-			select {
-			case c.frames <- frame:
-			default:
-				// Dropped frame for slow consumer
-			}
+			c.captureTick(g)
 		}
 	}
 }
 
-func (c *windowsCapturer) captureFrame(dst []byte, bmi *bitmapInfo, srcX, srcY, w, h int) error {
+// dibGrabber holds the buffers and bitmap description reused between frames,
+// resized when the monitor being captured changes size.
+type dibGrabber struct {
+	bgraBuf, rgbaBuf []byte
+	w, h             int
+	bmi              bitmapInfo
+}
+
+// resize prepares the buffers for a w x h capture.
+func (g *dibGrabber) resize(w, h int) {
+	if w == g.w && h == g.h && len(g.bgraBuf) == w*h*4 {
+		return
+	}
+	g.w, g.h = w, h
+	g.bgraBuf = make([]byte, w*h*4)
+	g.rgbaBuf = make([]byte, w*h*4)
+	g.bmi.bmiHeader.biWidth = int32(w)
+	g.bmi.bmiHeader.biHeight = -int32(h) // Negative for top-down DIB
+}
+
+// captureTick grabs one frame and offers it to the consumer, skipping it on
+// error.
+func (c *windowsCapturer) captureTick(g *dibGrabber) {
+	bounds, currentDispIdx := c.getActiveDisplayBounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	g.resize(w, h)
+
+	if c.captureFrame(g.bgraBuf, &g.bmi, bounds) != nil {
+		return
+	}
+	bgraToRGBA(g.bgraBuf, g.rgbaBuf, w, h)
+
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	copy(rgba.Pix, g.rgbaBuf)
+
+	frame := &Frame{
+		Image: rgba,
+		// The monitor's rectangle in global virtual-desktop
+		// coordinates, not an origin-anchored one: input injection
+		// needs the offset to aim clicks at the monitor being viewed.
+		Bounds:       bounds,
+		DisplayIndex: currentDispIdx,
+		CapturedAt:   time.Now(),
+		SequenceNum:  c.seqNum.Add(1),
+	}
+
+	select {
+	case c.frames <- frame:
+	default:
+		// Dropped frame for slow consumer
+	}
+}
+
+func (c *windowsCapturer) captureFrame(dst []byte, bmi *bitmapInfo, bounds image.Rectangle) error {
+	srcX, srcY, w, h := bounds.Min.X, bounds.Min.Y, bounds.Dx(), bounds.Dy()
 	hDesktopDC, _, _ := procGetDC.Call(0)
 	if hDesktopDC == 0 {
 		return fmt.Errorf("GetDC failed")

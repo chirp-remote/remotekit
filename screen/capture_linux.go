@@ -82,34 +82,49 @@ func NewCapturer(config CaptureConfig) (Capturer, error) {
 		config.DisplayIndex = 0
 	}
 
-	ds := DetectDisplayServer()
-	// Under Wayland, prioritize native Wayland / PipeWire / Mutter ScreenCast capturer
-	if ds == DisplayServerWayland {
-		if cap, err := newWaylandCapturer(config); err == nil {
-			return cap, nil
-		}
-	}
-
-	// When running under X11 or with DISPLAY available, prioritize direct X11 capture
-	if ds == DisplayServerX11 || os.Getenv("DISPLAY") != "" {
-		if cap, err := newX11Capturer(config); err == nil {
-			return cap, nil
-		}
-	}
-
-	// Default fallback: try Wayland first if not tried, then X11
-	if ds != DisplayServerWayland {
-		if wcap, werr := newWaylandCapturer(config); werr == nil {
-			return wcap, nil
+	for _, try := range backendOrder(DetectDisplayServer()) {
+		if c := try(config); c != nil {
+			return c, nil
 		}
 	}
 
 	cap, err := newX11Capturer(config)
-	if err == nil {
-		return cap, nil
+	if err != nil {
+		return nil, err
 	}
+	return cap, nil
+}
 
-	return nil, err
+// backendOrder is the capturers to try, best first, for the display server.
+// Under Wayland, native Wayland / PipeWire / Mutter ScreenCast comes first.
+// Under X11, or with DISPLAY available, direct X11 capture does. Otherwise
+// Wayland is tried before the X11 default.
+func backendOrder(ds DisplayServer) []func(CaptureConfig) Capturer {
+	var order []func(CaptureConfig) Capturer
+	if ds == DisplayServerWayland {
+		order = append(order, tryWayland)
+	}
+	if ds == DisplayServerX11 || os.Getenv("DISPLAY") != "" {
+		order = append(order, tryX11)
+	}
+	if ds != DisplayServerWayland {
+		order = append(order, tryWayland)
+	}
+	return order
+}
+
+func tryWayland(config CaptureConfig) Capturer {
+	if c, err := newWaylandCapturer(config); err == nil {
+		return c
+	}
+	return nil
+}
+
+func tryX11(config CaptureConfig) Capturer {
+	if c, err := newX11Capturer(config); err == nil {
+		return c
+	}
+	return nil
 }
 
 func newX11Capturer(config CaptureConfig) (*x11Capturer, error) {
@@ -227,34 +242,34 @@ func (c *x11Capturer) Displays() ([]Display, error) {
 // displaysLocked enumerates monitors via RANDR, falling back to the whole X
 // screen as a single display. Callers must hold c.mu.
 func (c *x11Capturer) displaysLocked() []Display {
-	whole := []Display{{
+	if c.randrReady {
+		if displays := c.randrDisplays(); len(displays) > 0 {
+			return displays
+		}
+	}
+	return []Display{{
 		Index:   0,
 		Name:    "X11 Screen (default)",
 		Bounds:  image.Rect(0, 0, int(c.width), int(c.height)),
 		Primary: true,
 	}}
+}
 
-	if !c.randrReady {
-		return whole
-	}
-
+// randrDisplays lists the monitors RandR reports, or nil when it reports
+// none.
+func (c *x11Capturer) randrDisplays() []Display {
 	reply, err := randr.GetMonitors(c.conn, c.root, true).Reply()
-	if err != nil || reply == nil || len(reply.Monitors) == 0 {
-		return whole
+	if err != nil || reply == nil {
+		return nil
 	}
-
 	displays := make([]Display, 0, len(reply.Monitors))
 	for _, m := range reply.Monitors {
 		if m.Width == 0 || m.Height == 0 {
 			continue
 		}
-		name := fmt.Sprintf("Monitor %d", len(displays)+1)
-		if atomName, nErr := xproto.GetAtomName(c.conn, m.Name).Reply(); nErr == nil && atomName != nil && atomName.Name != "" {
-			name = atomName.Name
-		}
 		displays = append(displays, Display{
 			Index: len(displays),
-			Name:  name,
+			Name:  c.monitorName(m, len(displays)+1),
 			Bounds: image.Rect(
 				int(m.X), int(m.Y),
 				int(m.X)+int(m.Width), int(m.Y)+int(m.Height),
@@ -262,11 +277,15 @@ func (c *x11Capturer) displaysLocked() []Display {
 			Primary: m.Primary,
 		})
 	}
-
-	if len(displays) == 0 {
-		return whole
-	}
 	return displays
+}
+
+// monitorName is the monitor's own name, or "Monitor n" when it has none.
+func (c *x11Capturer) monitorName(m randr.MonitorInfo, n int) string {
+	if atomName, err := xproto.GetAtomName(c.conn, m.Name).Reply(); err == nil && atomName != nil && atomName.Name != "" {
+		return atomName.Name
+	}
+	return fmt.Sprintf("Monitor %d", n)
 }
 
 // activeRectLocked returns the region of the X screen to grab -- the selected
@@ -355,8 +374,7 @@ func (c *x11Capturer) SetDisplay(index int) error {
 func (c *x11Capturer) captureLoop(ctx context.Context) {
 	defer close(c.frames)
 
-	interval := time.Second / time.Duration(c.config.TargetFPS)
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(time.Second / time.Duration(c.config.TargetFPS))
 	defer ticker.Stop()
 
 	// Sized to the full screen so a switch to a larger monitor, or a
@@ -371,59 +389,62 @@ func (c *x11Capturer) captureLoop(ctx context.Context) {
 			if !c.running.Load() {
 				return
 			}
-
-			// Re-read every tick so SetDisplay, a resolution change and a
-			// hot-plugged monitor all take effect on the next frame without
-			// restarting capture.
-			c.mu.Lock()
-			// The index of the monitor actually grabbed, not the one
-			// asked for: they differ once the selected monitor is gone.
-			rect, dispIdx := c.activeRectLocked()
-			c.mu.Unlock()
-
-			w := rect.Dx()
-			h := rect.Dy()
-			if w <= 0 || h <= 0 {
-				continue
-			}
-			if need := w * h * 4; need > len(rgbaBuf) {
-				rgbaBuf = make([]byte, need)
-			}
-
-			var err error
-			if c.shmAvailable {
-				err = c.captureSHM(rgbaBuf, rect)
-			} else {
-				err = c.captureFallback(rgbaBuf, rect)
-			}
-
-			if err != nil {
-				continue // Skip frame on error
-			}
-
-			// Create image from captured buffer (copy pixels to decouple from reusable buffer)
-			rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-			copy(rgba.Pix, rgbaBuf[:w*h*4])
-
-			frame := &Frame{
-				Image: rgba,
-				// The monitor's rectangle in global screen coordinates, not
-				// an origin-anchored one: input injection needs the offset to
-				// aim clicks at the monitor actually being viewed.
-				Bounds:       rect,
-				DisplayIndex: dispIdx,
-				CapturedAt:   time.Now(),
-				SequenceNum:  c.seqNum.Add(1),
-			}
-
-			// Non-blocking send: drop frame if consumer is slow
-			select {
-			case c.frames <- frame:
-			default:
-				// Frame dropped — consumer too slow
-			}
+			c.captureTick(&rgbaBuf)
 		}
 	}
+}
+
+// captureTick grabs one frame and offers it to the consumer, skipping it on
+// error.
+func (c *x11Capturer) captureTick(rgbaBuf *[]byte) {
+	// Re-read every tick so SetDisplay, a resolution change and a
+	// hot-plugged monitor all take effect on the next frame without
+	// restarting capture.
+	c.mu.Lock()
+	// The index of the monitor actually grabbed, not the one
+	// asked for: they differ once the selected monitor is gone.
+	rect, dispIdx := c.activeRectLocked()
+	c.mu.Unlock()
+
+	w, h := rect.Dx(), rect.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if need := w * h * 4; need > len(*rgbaBuf) {
+		*rgbaBuf = make([]byte, need)
+	}
+	if c.grab(*rgbaBuf, rect) != nil {
+		return // Skip frame on error
+	}
+
+	// Create image from captured buffer (copy pixels to decouple from reusable buffer)
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	copy(rgba.Pix, (*rgbaBuf)[:w*h*4])
+
+	frame := &Frame{
+		Image: rgba,
+		// The monitor's rectangle in global screen coordinates, not
+		// an origin-anchored one: input injection needs the offset to
+		// aim clicks at the monitor actually being viewed.
+		Bounds:       rect,
+		DisplayIndex: dispIdx,
+		CapturedAt:   time.Now(),
+		SequenceNum:  c.seqNum.Add(1),
+	}
+
+	// Non-blocking send: drop frame if consumer is slow
+	select {
+	case c.frames <- frame:
+	default:
+		// Frame dropped — consumer too slow
+	}
+}
+
+func (c *x11Capturer) grab(dst []byte, rect image.Rectangle) error {
+	if c.shmAvailable {
+		return c.captureSHM(dst, rect)
+	}
+	return c.captureFallback(dst, rect)
 }
 
 // x11Rect narrows a capture rectangle to the types the X11 protocol uses:
