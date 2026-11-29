@@ -64,3 +64,55 @@ func TestCaptureUnavailableWithoutABackend(t *testing.T) {
 		t.Errorf("reason = %q, want %q", m["reason"], want)
 	}
 }
+
+// The application that embeds the runner hears of a failed capture too, not
+// only the viewer: its own window may otherwise say the screen is being seen
+// (chirp-remote/chirp#150).
+func TestOnCaptureUnavailableHearsAMissingBackend(t *testing.T) {
+	got := make(chan CaptureUnavailable, 1)
+	r := &Runner{id: "agent-1"}
+	r.OnCaptureUnavailable(func(c CaptureUnavailable) { got <- c })
+	r.newCapturer = func(screen.CaptureConfig) (screen.Capturer, error) {
+		return nil, fmt.Errorf("%w: not implemented", screen.ErrCaptureNotReady)
+	}
+	firstReply(t, r, sessionStart, 5*time.Second)
+	select {
+	case c := <-got:
+		want := CaptureUnavailable{Reason: "no screen capture backend is available on this endpoint"}
+		if c != want {
+			t.Fatalf("got %+v, want %+v", c, want)
+		}
+	default:
+		t.Fatal("OnCaptureUnavailable was not called")
+	}
+}
+
+func TestOnCaptureUnavailableNamesTheMissingPermission(t *testing.T) {
+	got := make(chan CaptureUnavailable, 1)
+	r := &Runner{id: "agent-1"}
+	r.OnCaptureUnavailable(func(c CaptureUnavailable) { got <- c })
+	r.newCapturer = func(screen.CaptureConfig) (screen.Capturer, error) {
+		return &refusingCapturer{err: permission.Missing(screen.ErrPermissionDenied, permission.ScreenRecording)}, nil
+	}
+	firstReply(t, r, sessionStart, 5*time.Second)
+	select {
+	case c := <-got:
+		if c.Permission != "screen_recording" {
+			t.Fatalf("Permission = %q, want screen_recording", c.Permission)
+		}
+	default:
+		t.Fatal("OnCaptureUnavailable was not called")
+	}
+}
+
+func TestOnCaptureUnavailableIsSilentWhenCaptureWorks(t *testing.T) {
+	called := make(chan struct{}, 1)
+	r := &Runner{id: "agent-1"}
+	r.OnCaptureUnavailable(func(CaptureUnavailable) { called <- struct{}{} })
+	firstReply(t, r, sessionStart, 500*time.Millisecond)
+	select {
+	case <-called:
+		t.Fatal("OnCaptureUnavailable was called though capture started")
+	default:
+	}
+}

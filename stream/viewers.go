@@ -209,3 +209,21 @@ func (q *eventQueue) run() {
 		}
 	}
 }
+
+// CaptureUnavailable says why the runner could not start capturing the screen.
+type CaptureUnavailable struct {
+	// Reason is the text the viewer is sent.
+	Reason string
+	// Permission is the permission's ID (permission.ID) when capture failed
+	// for a grant the machine has not given, and "" otherwise.
+	Permission string
+}
+
+// OnCaptureUnavailable registers fn for every failed capture start, after the
+// viewer has been told. Without it the application that embeds the runner
+// cannot know that nothing is being captured, and may tell its user that the
+// screen is being seen. fn runs on the session's goroutine, outside the
+// runner's locks, so keep it short.
+//
+// Call it before Serve.
+func (r *Runner) OnCaptureUnavailable(fn func(CaptureUnavailable)) { r.onCaptureUnavailable = fn }
