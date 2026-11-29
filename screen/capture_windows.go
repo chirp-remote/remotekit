@@ -223,7 +223,7 @@ func NewCapturer(config CaptureConfig) (Capturer, error) {
 	w, h := primaryScreenSize()
 
 	// If current display resolution is below standard FullHD, attempt to auto-negotiate to 1080p
-	if w < 1920 && w > 0 && TrySetDisplayResolution(1920, 1080) {
+	if belowFullHD(w) && TrySetDisplayResolution(1920, 1080) {
 		w, h = primaryScreenSize()
 	}
 	if w <= 0 {
@@ -238,6 +238,12 @@ func NewCapturer(config CaptureConfig) (Capturer, error) {
 		width:  w,
 		height: h,
 	}, nil
+}
+
+// belowFullHD reports whether a screen w pixels wide is a known size under
+// 1920.
+func belowFullHD(w int) bool {
+	return w > 0 && w < 1920
 }
 
 // primaryScreenSize is the primary display's size in pixels.
@@ -388,9 +394,17 @@ type dibGrabber struct {
 	bmi              bitmapInfo
 }
 
+// fits reports whether the buffers are already sized for a w x h capture.
+func (g *dibGrabber) fits(w, h int) bool {
+	if w != g.w || h != g.h {
+		return false
+	}
+	return len(g.bgraBuf) == w*h*4
+}
+
 // resize prepares the buffers for a w x h capture.
 func (g *dibGrabber) resize(w, h int) {
-	if w == g.w && h == g.h && len(g.bgraBuf) == w*h*4 {
+	if g.fits(w, h) {
 		return
 	}
 	g.w, g.h = w, h
