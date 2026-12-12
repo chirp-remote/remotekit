@@ -856,9 +856,7 @@ func (r *Runner) runSignalingLoop(ctx context.Context, conn SignalConn) {
 					}
 					notice, _ := json.Marshal(unavailable)
 					_ = safeWrite(notice)
-					if r.onCaptureUnavailable != nil {
-						r.onCaptureUnavailable(CaptureUnavailable{Reason: unavailable["reason"], Permission: unavailable["permission"]})
-					}
+					r.emitCaptureUnavailable(unavailable["reason"], unavailable["permission"])
 					continue
 				}
 

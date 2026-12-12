@@ -227,3 +227,9 @@ type CaptureUnavailable struct {
 //
 // Call it before Serve.
 func (r *Runner) OnCaptureUnavailable(fn func(CaptureUnavailable)) { r.onCaptureUnavailable = fn }
+
+func (r *Runner) emitCaptureUnavailable(reason, permission string) {
+	if r.onCaptureUnavailable != nil {
+		r.onCaptureUnavailable(CaptureUnavailable{Reason: reason, Permission: permission})
+	}
+}
