@@ -897,6 +897,7 @@ func (s *signalSession) notifyCaptureUnavailable(err error) {
 		unavailable["permission"] = missing.Permission.ID()
 	}
 	s.sendNotice(unavailable)
+	s.r.emitCaptureUnavailable(unavailable["reason"], unavailable["permission"])
 }
 
 // frameSender carries one capture's frames to the viewers.
