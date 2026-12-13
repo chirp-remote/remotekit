@@ -104,6 +104,10 @@ type Runner struct {
 	sessionsMu sync.Mutex
 	sessions   map[*sessionHook]struct{}
 
+	// onCaptureUnavailable hears every failed capture start; see
+	// OnCaptureUnavailable.
+	onCaptureUnavailable func(CaptureUnavailable)
+
 	// disableRelay and onRelayMode govern the JPEG fallback; see
 	// DisableRelayFallback and OnRelayMode.
 	disableRelay bool
