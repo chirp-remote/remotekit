@@ -110,6 +110,26 @@ func (w *wsConnAdapter) SetDeadline(t time.Time) error {
 	return w.SetWriteDeadline(t)
 }
 
+// httpError is a refusal to send to the caller as a plain-text HTTP error.
+type httpError struct {
+	status int
+	msg    string
+}
+
+func (e *httpError) Error() string { return e.msg }
+
+func (e *httpError) write(w http.ResponseWriter) { http.Error(w, e.msg, e.status) }
+
+// pairingRequest is what an agent sends to redeem a pairing code.
+type pairingRequest struct {
+	PairingCode string `json:"pairing_code"`
+	Hostname    string `json:"hostname"`
+	OS          string `json:"os"`
+	Arch        string `json:"arch"`
+	PublicKey   string `json:"public_key"`
+	KeyProof    string `json:"key_proof"`
+}
+
 // HandlePairing handles one-time pairing requests from agents.
 func (ts *TunnelServer) HandlePairing(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -117,38 +137,32 @@ func (ts *TunnelServer) HandlePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		PairingCode string `json:"pairing_code"`
-		Hostname    string `json:"hostname"`
-		OS          string `json:"os"`
-		Arch        string `json:"arch"`
-		PublicKey   string `json:"public_key"`
-		KeyProof    string `json:"key_proof"`
-	}
-
+	var req pairingRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request payload", http.StatusBadRequest)
 		return
 	}
 
-	ctx := r.Context()
-	codeHash := HashCredential(req.PairingCode)
-	pc, err := ts.store.GetPairingCodeByHash(ctx, codeHash)
-	if err != nil || pc.Used || time.Now().After(pc.ExpiresAt) {
-		http.Error(w, "Invalid, expired, or already used pairing code", http.StatusUnauthorized)
+	resp, herr := ts.enrol(r.Context(), req)
+	if herr != nil {
+		herr.write(w)
 		return
 	}
 
-	// Checked before the code is redeemed, so a request that cannot use the
-	// code does not burn it for the device it was meant for.
-	if err := ts.checkEnrolKey(pc, req.PairingCode, req.PublicKey, req.KeyProof, time.Now()); err != nil {
-		http.Error(w, "Device key refused: "+err.Error(), http.StatusUnauthorized)
-		return
-	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
 
+// enrol redeems the pairing code and registers the agent, returning the
+// credentials to send back.
+func (ts *TunnelServer) enrol(ctx context.Context, req pairingRequest) (map[string]interface{}, *httpError) {
+	pc, herr := ts.redeemablePairingCode(ctx, req)
+	if herr != nil {
+		return nil, herr
+	}
 	if err := ts.store.MarkPairingCodeUsed(ctx, pc.ID); err != nil {
-		http.Error(w, "Failed to redeem pairing code", http.StatusInternalServerError)
-		return
+		return nil, &httpError{http.StatusInternalServerError, "Failed to redeem pairing code"}
 	}
 
 	if _, ok := ParseDevicePublicKey(req.PublicKey); !ok {
@@ -173,76 +187,46 @@ func (ts *TunnelServer) HandlePairing(w http.ResponseWriter, r *http.Request) {
 	// hashing it, so the "hash" was the plaintext with a constant suffix.
 	credToken, err := newAgentToken()
 	if err != nil {
-		http.Error(w, "Failed to issue agent credential", http.StatusInternalServerError)
-		return
+		return nil, &httpError{http.StatusInternalServerError, "Failed to issue agent credential"}
 	}
 	agent.TokenHash = HashCredential(credToken)
 
 	if err := ts.store.CreateAgent(ctx, agent); err != nil {
-		http.Error(w, "Failed to register agent", http.StatusInternalServerError)
-		return
+		return nil, &httpError{http.StatusInternalServerError, "Failed to register agent"}
 	}
 
-	resp := map[string]interface{}{
+	return map[string]interface{}{
 		"agent_id":      agent.ID,
 		"agent_token":   credToken,
 		"server_status": "enrolled",
-	}
+	}, nil
+}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(resp)
+// redeemablePairingCode finds the code and checks it can be used with the
+// request's key, without redeeming it.
+func (ts *TunnelServer) redeemablePairingCode(ctx context.Context, req pairingRequest) (PairingCode, *httpError) {
+	pc, err := ts.store.GetPairingCodeByHash(ctx, HashCredential(req.PairingCode))
+	if err != nil || pc.Used || time.Now().After(pc.ExpiresAt) {
+		return PairingCode{}, &httpError{http.StatusUnauthorized, "Invalid, expired, or already used pairing code"}
+	}
+	// Checked before the code is redeemed, so a request that cannot use the
+	// code does not burn it for the device it was meant for.
+	if err := ts.checkEnrolKey(pc, req.PairingCode, req.PublicKey, req.KeyProof, time.Now()); err != nil {
+		return PairingCode{}, &httpError{http.StatusUnauthorized, "Device key refused: " + err.Error()}
+	}
+	return pc, nil
 }
 
 // HandleConnect upgrades outbound agent WebSocket connection to a multiplexed Yamux session.
 func (ts *TunnelServer) HandleConnect(w http.ResponseWriter, r *http.Request) {
-	agentID := r.Header.Get("X-Barahn-Agent-ID")
-	agentToken := r.Header.Get("X-Barahn-Agent-Token")
-
-	if agentID == "" || agentToken == "" {
-		http.Error(w, "Missing agent authentication headers", http.StatusUnauthorized)
-		return
-	}
-
 	ctx := r.Context()
-	agent, err := ts.store.GetAgentByID(ctx, agentID)
-	if err != nil {
-		http.Error(w, "Agent not found", http.StatusUnauthorized)
+	agent, herr := ts.authenticateAgent(r)
+	if herr != nil {
+		herr.write(w)
 		return
 	}
-
-	// An agent with no stored hash predates the random credential and must
-	// re-enrol; it must not fall through to a comparison that could match.
-	if agent.TokenHash == "" ||
-		subtle.ConstantTimeCompare([]byte(HashCredential(agentToken)), []byte(agent.TokenHash)) != 1 {
-		http.Error(w, "Invalid agent token", http.StatusUnauthorized)
-		return
-	}
-
-	if err := ts.checkDeviceProof(agent, r); err != nil {
-		http.Error(w, "Invalid device proof", http.StatusUnauthorized)
-		return
-	}
-
-	// Update OS and Hostname if provided and changed
-	agentOS := r.Header.Get("X-Barahn-Agent-OS")
-	agentHostname := r.Header.Get("X-Barahn-Agent-Hostname")
-	agentArch := r.Header.Get("X-Barahn-Agent-Arch")
-	if agentOS != "" || agentHostname != "" || agentArch != "" {
-		hostname := agent.Hostname
-		if agentHostname != "" {
-			hostname = agentHostname
-		}
-		osStr := agent.OS
-		if agentOS != "" {
-			osStr = agentOS
-		}
-		arch := agent.Arch
-		if agentArch != "" {
-			arch = agentArch
-		}
-		_ = ts.store.UpdateAgentInfo(ctx, agentID, hostname, osStr, arch)
-	}
+	agentID := r.Header.Get("X-Barahn-Agent-ID")
+	ts.updateAgentInfo(ctx, agentID, agent, r)
 
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -264,6 +248,56 @@ func (ts *TunnelServer) HandleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Keep-alive stream loop
 	go ts.handleAgentControlStream(ctx, agentID, session)
+}
+
+// authenticateAgent checks the connect headers: the agent's token, then its
+// device proof.
+func (ts *TunnelServer) authenticateAgent(r *http.Request) (AgentIdentity, *httpError) {
+	agentID := r.Header.Get("X-Barahn-Agent-ID")
+	agentToken := r.Header.Get("X-Barahn-Agent-Token")
+	if agentID == "" || agentToken == "" {
+		return AgentIdentity{}, &httpError{http.StatusUnauthorized, "Missing agent authentication headers"}
+	}
+
+	agent, err := ts.store.GetAgentByID(r.Context(), agentID)
+	if err != nil {
+		return AgentIdentity{}, &httpError{http.StatusUnauthorized, "Agent not found"}
+	}
+
+	// An agent with no stored hash predates the random credential and must
+	// re-enrol; it must not fall through to a comparison that could match.
+	if agent.TokenHash == "" ||
+		subtle.ConstantTimeCompare([]byte(HashCredential(agentToken)), []byte(agent.TokenHash)) != 1 {
+		return AgentIdentity{}, &httpError{http.StatusUnauthorized, "Invalid agent token"}
+	}
+
+	if err := ts.checkDeviceProof(agent, r); err != nil {
+		return AgentIdentity{}, &httpError{http.StatusUnauthorized, "Invalid device proof"}
+	}
+	return agent, nil
+}
+
+// updateAgentInfo records the OS, hostname and architecture the agent
+// reported, where they were provided and differ from what is stored.
+func (ts *TunnelServer) updateAgentInfo(ctx context.Context, agentID string, agent AgentIdentity, r *http.Request) {
+	agentOS := r.Header.Get("X-Barahn-Agent-OS")
+	agentHostname := r.Header.Get("X-Barahn-Agent-Hostname")
+	agentArch := r.Header.Get("X-Barahn-Agent-Arch")
+	if agentOS == "" && agentHostname == "" && agentArch == "" {
+		return
+	}
+	_ = ts.store.UpdateAgentInfo(ctx, agentID,
+		valueOr(agentHostname, agent.Hostname),
+		valueOr(agentOS, agent.OS),
+		valueOr(agentArch, agent.Arch))
+}
+
+// valueOr returns v, or fallback when v is empty.
+func valueOr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
 }
 
 func (ts *TunnelServer) handleAgentControlStream(ctx context.Context, agentID string, session *yamux.Session) {
