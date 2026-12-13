@@ -135,51 +135,84 @@ func NewTunnelClient(credsPath string, insecureSkipVerify bool) *TunnelClient {
 // EnrollWithDeviceKey. Anything else enrols the agent without a device key,
 // which a server accepts until its TokenOnlyUntil, if it sets one.
 func Enroll(serverAddr, pairingCode, hostname, osName, arch, pubKey, savePath string, insecureSkipVerify bool) (*AgentCredentials, error) {
-	return enroll(serverAddr, pairingCode, hostname, osName, arch, pubKey, "", savePath, insecureSkipVerify)
+	return enroll(enrollRequest{
+		serverAddr: serverAddr, pairingCode: pairingCode, hostname: hostname, osName: osName, arch: arch,
+		pubKey: pubKey, savePath: savePath, insecureSkipVerify: insecureSkipVerify,
+	})
+}
+
+// enrollRequest is what a pairing exchange sends and where it saves the result.
+type enrollRequest struct {
+	serverAddr         string
+	pairingCode        string
+	hostname           string
+	osName             string
+	arch               string
+	pubKey             string
+	keyProof           string // the device key's proof of possession; empty without one
+	savePath           string
+	insecureSkipVerify bool
 }
 
 // enroll is Enroll with the device key's proof of possession, which only
 // EnrollWithDeviceKey can produce.
-func enroll(serverAddr, pairingCode, hostname, osName, arch, pubKey, keyProof, savePath string, insecureSkipVerify bool) (*AgentCredentials, error) {
-	if savePath == "" {
-		savePath = "/etc/barahn/agent.pem"
+func enroll(req enrollRequest) (*AgentCredentials, error) {
+	if req.savePath == "" {
+		req.savePath = "/etc/barahn/agent.pem"
+	}
+	if !req.insecureSkipVerify && os.Getenv("BARAHN_INSECURE_SKIP_VERIFY") == "true" {
+		req.insecureSkipVerify = true
 	}
 
-	if !insecureSkipVerify && os.Getenv("BARAHN_INSECURE_SKIP_VERIFY") == "true" {
-		insecureSkipVerify = true
-	}
-
-	parsedURL, err := url.ParseRequestURI(serverAddr)
+	pairURL, err := pairingURL(req.serverAddr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid server address: %w", err)
-	}
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return nil, fmt.Errorf("invalid server address scheme: must be http or https")
-	}
-	if parsedURL.Host == "" {
-		return nil, fmt.Errorf("invalid server address host: host cannot be empty")
-	}
-	if err := ValidateServerAddr(serverAddr); err != nil {
 		return nil, err
 	}
+	creds, err := postPairing(pairURL, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveCredentials(req.savePath, creds); err != nil {
+		return nil, fmt.Errorf("failed to save agent credentials to %s: %w", req.savePath, err)
+	}
+	return creds, nil
+}
 
-	pairURL := parsedURL.JoinPath("tunnel", "pair").String()
+// pairingURL validates the server address and returns the pairing endpoint.
+func pairingURL(serverAddr string) (string, error) {
+	parsedURL, err := url.ParseRequestURI(serverAddr)
+	if err != nil {
+		return "", fmt.Errorf("invalid server address: %w", err)
+	}
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return "", fmt.Errorf("invalid server address scheme: must be http or https")
+	}
+	if parsedURL.Host == "" {
+		return "", fmt.Errorf("invalid server address host: host cannot be empty")
+	}
+	if err := ValidateServerAddr(serverAddr); err != nil {
+		return "", err
+	}
+	return parsedURL.JoinPath("tunnel", "pair").String(), nil
+}
 
+// postPairing redeems the pairing code at pairURL and returns the credentials
+// the server issued.
+func postPairing(pairURL string, req enrollRequest) (*AgentCredentials, error) {
 	payload := map[string]string{
-		"pairing_code": pairingCode,
-		"hostname":     hostname,
-		"os":           osName,
-		"arch":         arch,
-		"public_key":   pubKey,
+		"pairing_code": req.pairingCode,
+		"hostname":     req.hostname,
+		"os":           req.osName,
+		"arch":         req.arch,
+		"public_key":   req.pubKey,
 	}
-	if keyProof != "" {
-		payload["key_proof"] = keyProof
+	if req.keyProof != "" {
+		payload["key_proof"] = req.keyProof
 	}
-
 	bodyBytes, _ := json.Marshal(payload)
 
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	if cfg := clientTLSConfig("", insecureSkipVerify); cfg != nil {
+	if cfg := clientTLSConfig("", req.insecureSkipVerify); cfg != nil {
 		httpClient.Transport = &http.Transport{TLSClientConfig: cfg}
 	}
 
@@ -201,7 +234,7 @@ func enroll(serverAddr, pairingCode, hostname, osName, arch, pubKey, keyProof, s
 		return nil, fmt.Errorf("failed to decode credentials response: %w", err)
 	}
 
-	creds.ServerAddr = serverAddr
+	creds.ServerAddr = req.serverAddr
 	// Trust on first use: whatever key the server just proved it holds is
 	// the only one this agent will accept from now on when CA verification
 	// is off. It is recorded either way, so turning skip-verify on later
@@ -211,11 +244,6 @@ func enroll(serverAddr, pairingCode, hostname, osName, arch, pubKey, keyProof, s
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		creds.ServerKeyPin = ServerKeyPin(resp.TLS.PeerCertificates[0])
 	}
-
-	if err := saveCredentials(savePath, &creds); err != nil {
-		return nil, fmt.Errorf("failed to save agent credentials to %s: %w", savePath, err)
-	}
-
 	return &creds, nil
 }
 
@@ -232,7 +260,11 @@ func EnrollWithDeviceKey(serverAddr, pairingCode, hostname, osName, arch, keyPat
 		return nil, fmt.Errorf("device key: %w", err)
 	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
-	creds, err := enroll(serverAddr, pairingCode, hostname, osName, arch, EncodeDevicePublicKey(pub), signEnrol(priv, pairingCode), savePath, insecureSkipVerify)
+	creds, err := enroll(enrollRequest{
+		serverAddr: serverAddr, pairingCode: pairingCode, hostname: hostname, osName: osName, arch: arch,
+		pubKey: EncodeDevicePublicKey(pub), keyProof: signEnrol(priv, pairingCode),
+		savePath: savePath, insecureSkipVerify: insecureSkipVerify,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -266,17 +298,22 @@ func ValidateServerAddr(addr string) error {
 	case "https":
 		return nil
 	case "http":
-		host := strings.ToLower(u.Hostname())
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-			return nil
-		}
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if isLoopbackHost(strings.ToLower(u.Hostname())) {
 			return nil
 		}
 		return ErrInsecureServerAddr
 	default:
 		return fmt.Errorf("invalid server address scheme: must be http or https")
 	}
+}
+
+// isLoopbackHost reports whether host (lower-case) never leaves the machine.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func saveCredentials(path string, creds *AgentCredentials) error {
@@ -319,26 +356,25 @@ func LoadCredentials(path string) (*AgentCredentials, error) {
 	return &creds, nil
 }
 
-// Connect connects outbound over WebSocket/TLS 1.3 to the control plane, initializes Yamux, and accepts reverse streams.
-func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) error {
-	if err := ValidateServerAddr(creds.ServerAddr); err != nil {
-		return err
-	}
-	wsURL := creds.ServerAddr
+// tunnelWSURL turns the control plane's http(s) address into its tunnel
+// WebSocket endpoint.
+func tunnelWSURL(serverAddr string) string {
+	wsURL := serverAddr
 	if strings.HasPrefix(wsURL, "https://") {
 		wsURL = "wss" + wsURL[5:]
 	} else if strings.HasPrefix(wsURL, "http://") {
 		wsURL = "ws" + wsURL[4:]
 	}
+	return strings.TrimSuffix(wsURL, "/") + "/tunnel/connect"
+}
 
-	wsURL = strings.TrimSuffix(wsURL, "/")
-	wsURL += "/tunnel/connect"
-
+// connectHeaders is how the agent introduces itself when it dials.
+func connectHeaders(creds *AgentCredentials) (http.Header, error) {
 	header := http.Header{}
 	header.Set("X-Barahn-Agent-ID", creds.AgentID)
 	header.Set("X-Barahn-Agent-Token", creds.AgentToken)
 	if err := connectProofHeaders(header, creds, AudienceTunnel, time.Now()); err != nil {
-		return err
+		return nil, err
 	}
 
 	sysInfo := osinfo.Detect()
@@ -347,17 +383,27 @@ func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) er
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
 		header.Set("X-Barahn-Agent-Hostname", hostname)
 	}
+	return header, nil
+}
+
+// Connect connects outbound over WebSocket/TLS 1.3 to the control plane, initializes Yamux, and accepts reverse streams.
+func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) error {
+	if err := ValidateServerAddr(creds.ServerAddr); err != nil {
+		return err
+	}
+	header, err := connectHeaders(creds)
+	if err != nil {
+		return err
+	}
 
 	dialer := wsDialer(creds.ServerKeyPin, tc.insecureSkipVerify)
-
-	ws, _, err := dialer.DialContext(ctx, wsURL, header)
+	ws, _, err := dialer.DialContext(ctx, tunnelWSURL(creds.ServerAddr), header)
 	if err != nil {
 		return fmt.Errorf("failed to dial websocket tunnel: %w", err)
 	}
 	defer func() { _ = ws.Close() }()
 
-	conn := &wsConnAdapter{Conn: ws}
-	session, err := yamux.Client(conn, DefaultYamuxConfig())
+	session, err := yamux.Client(&wsConnAdapter{Conn: ws}, DefaultYamuxConfig())
 	if err != nil {
 		return fmt.Errorf("failed to establish yamux client session: %w", err)
 	}
@@ -368,7 +414,14 @@ func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) er
 		defer tc.OnStatusChange(false)
 	}
 
-	// Start heartbeat ticker over control stream
+	chirpTicker := startChirp(ctx, session, creds.AgentID)
+	defer chirpTicker.Stop()
+
+	return tc.acceptReverseStreams(ctx, session)
+}
+
+// startChirp starts the heartbeat ticker over the control stream.
+func startChirp(ctx context.Context, session *yamux.Session, agentID string) *heartbeat.ChirpTicker {
 	chirpTicker := heartbeat.NewChirpTicker(10*time.Second, func(ctx context.Context) error {
 		stream, err := session.OpenStream()
 		if err != nil {
@@ -377,15 +430,18 @@ func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) er
 		defer func() { _ = stream.Close() }()
 
 		msg := heartbeat.ChirpMessage{
-			AgentID:   creds.AgentID,
+			AgentID:   agentID,
 			Timestamp: time.Now().UTC(),
 		}
 		return json.NewEncoder(stream).Encode(msg)
 	})
 	chirpTicker.Start(ctx)
-	defer chirpTicker.Stop()
+	return chirpTicker
+}
 
-	// Loop accepting reverse tunnel stream requests from server
+// acceptReverseStreams serves reverse tunnel stream requests from the server
+// until ctx ends or the session closes.
+func (tc *TunnelClient) acceptReverseStreams(ctx context.Context, session *yamux.Session) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -398,7 +454,6 @@ func (tc *TunnelClient) Connect(ctx context.Context, creds *AgentCredentials) er
 				}
 				continue
 			}
-
 			go tc.handleReverseStream(stream)
 		}
 	}
