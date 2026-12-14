@@ -59,39 +59,45 @@ func isDataPlane(msgType string) bool {
 // handle applies one data plane message. fields is its content: for input,
 // the input event itself; for the rest, the message's own fields.
 func (d *dataPlane) handle(ctx context.Context, from sender, msgType string, fields map[string]interface{}, reply replyFunc) {
-	r := d.r
 	switch msgType {
 	case "input":
-		r.handleInputPayload(fields)
-
+		d.r.handleInputPayload(fields)
 	case "clipboard":
-		// An empty text is a valid clipboard: it clears it.
-		text, ok := fields["text"].(string)
-		if ok && r.allow(PermissionClipboard, "clipboard write") {
-			d.clipWatcher.UpdateLastText(text)
-			_ = d.clipMgr.SetText(ctx, text)
-			log.Printf("[AgentStream] Received and applied clipboard sync (%d bytes)\n", len(text))
-			r.clipboardEvent(ClipboardEvent{Direction: ClipboardToHost, ViewerID: from.id, Key: from.key, Size: len(text)})
-		}
-
+		d.handleClipboardWrite(ctx, from, fields)
 	case "file_start", "file_chunk", "file_complete":
-		d.files.omitPath = r.omitFilePathInReply
-		d.files.handle(from, msgType, fields, "agent", func(stage string) string {
-			if stage == "clipboard file transfer" {
-				if !r.allow(PermissionClipboard, stage) {
-					return PermissionClipboard + " has not been granted"
-				}
-				if !r.allow(PermissionFileTransfer, stage) {
-					return PermissionFileTransfer + " has not been granted"
-				}
-				return ""
-			}
-			if !r.allow(PermissionFileTransfer, stage) {
-				return PermissionFileTransfer + " has not been granted"
-			}
-			return ""
-		}, r.onFileOffer, true, r.onFileSaved, reply)
+		d.handleFileMessage(from, msgType, fields, reply)
 	}
+}
+
+func (d *dataPlane) handleClipboardWrite(ctx context.Context, from sender, fields map[string]interface{}) {
+	// An empty text is a valid clipboard: it clears it.
+	text, ok := fields["text"].(string)
+	if !ok || !d.r.allow(PermissionClipboard, "clipboard write") {
+		return
+	}
+	d.clipWatcher.UpdateLastText(text)
+	_ = d.clipMgr.SetText(ctx, text)
+	log.Printf("[AgentStream] Received and applied clipboard sync (%d bytes)\n", len(text))
+	d.r.clipboardEvent(ClipboardEvent{Direction: ClipboardToHost, ViewerID: from.id, Key: from.key, Size: len(text)})
+}
+
+func (d *dataPlane) handleFileMessage(from sender, msgType string, fields map[string]interface{}, reply replyFunc) {
+	r := d.r
+	d.files.omitPath = r.omitFilePathInReply
+	d.files.handle(from, msgType, fields, "agent", d.fileTransferGate, r.onFileOffer, true, r.onFileSaved, reply)
+}
+
+// fileTransferGate returns why stage may not go ahead, or "" when it may.
+// Copying files through the clipboard needs both the clipboard and file
+// transfer.
+func (d *dataPlane) fileTransferGate(stage string) string {
+	if stage == "clipboard file transfer" && !d.r.allow(PermissionClipboard, stage) {
+		return PermissionClipboard + " has not been granted"
+	}
+	if !d.r.allow(PermissionFileTransfer, stage) {
+		return PermissionFileTransfer + " has not been granted"
+	}
+	return ""
 }
 
 // handleChannelMessage applies one message from a viewer's data channel. The
@@ -103,20 +109,10 @@ func (d *dataPlane) handleChannelMessage(ctx context.Context, from sender, peer 
 	if err := json.Unmarshal(msg, &env); err != nil {
 		return
 	}
+	if d.handleChannelSpecial(ctx, from, peer, label, env) {
+		return
+	}
 	msgType := string(env.Type)
-	if label == webrtc.DataChannelControl && isDisplayMessage(env.Type) {
-		d.handleDisplayMessage(ctx, peer, label, env)
-		return
-	}
-	if label == webrtc.DataChannelControl && env.Type == bark.TypeListPermissions {
-		granted, gen := d.r.effectivePermissions()
-		sendPermissions(peer, label, d.r.id, granted, gen)
-		return
-	}
-	if label == webrtc.DataChannelTransfer && (env.Type == bark.TypeFileProgress || env.Type == bark.TypeFileSaved) {
-		d.r.fileReply(from, env)
-		return
-	}
 	if !isDataPlane(msgType) {
 		return
 	}
@@ -124,8 +120,32 @@ func (d *dataPlane) handleChannelMessage(ctx context.Context, from sender, peer 
 	if err := json.Unmarshal(env.Payload, &fields); err != nil || fields == nil {
 		return
 	}
+	d.handle(ctx, from, msgType, fields, d.channelReply(peer, label))
+}
+
+// handleChannelSpecial serves the messages that belong to the channel rather
+// than to the data plane -- monitor switching, the permission list and a
+// viewer's file receipts -- reporting whether env was one of them.
+func (d *dataPlane) handleChannelSpecial(ctx context.Context, from sender, peer *webrtc.PeerSession, label string, env bark.Envelope) bool {
+	switch {
+	case label == webrtc.DataChannelControl && isDisplayMessage(env.Type):
+		d.handleDisplayMessage(ctx, peer, label, env)
+	case label == webrtc.DataChannelControl && env.Type == bark.TypeListPermissions:
+		granted, gen := d.r.effectivePermissions()
+		sendPermissions(peer, label, d.r.id, granted, gen)
+	case label == webrtc.DataChannelTransfer && (env.Type == bark.TypeFileProgress || env.Type == bark.TypeFileSaved):
+		d.r.fileReply(from, env)
+	default:
+		return false
+	}
+	return true
+}
+
+// channelReply answers on the data channel the message came in on, as an
+// envelope.
+func (d *dataPlane) channelReply(peer *webrtc.PeerSession, label string) replyFunc {
 	agentID := d.r.id
-	d.handle(ctx, from, msgType, fields, func(replyType string, replyFields map[string]interface{}) {
+	return func(replyType string, replyFields map[string]interface{}) {
 		data, err := bark.EncodeEnvelope(bark.MessageType(replyType), agentID, replyFields)
 		if err != nil {
 			return
@@ -133,7 +153,7 @@ func (d *dataPlane) handleChannelMessage(ctx context.Context, from sender, peer 
 		if err := peer.SendData(label, data); err != nil {
 			log.Printf("[AgentStream] could not reply on data channel %s: %v\n", label, err)
 		}
-	})
+	}
 }
 
 // RequireDataChannel keeps the user's data off the signalling socket, so the
