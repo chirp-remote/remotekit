@@ -113,19 +113,32 @@ func (r *AgentStreamRunner) Serve(ctx context.Context, conn SignalConn) error {
 // AgentToken themselves before calling it -- an empty token means the agent
 // has to re-enrol.
 func (r *AgentStreamRunner) Start(ctx context.Context) {
-	headers, err := signalHeaders(r.creds)
+	headers, signalURL, err := r.prepareStart()
 	if err != nil {
 		log.Printf("[AgentStream Error] %v; not connecting\n", err)
 		return
 	}
-	if r.keyErr != nil {
-		log.Printf("[AgentStream Error] %v; not connecting\n", r.keyErr)
-		return
-	}
+	dialer := wsDialer(r.creds.ServerKeyPin, r.insecureSkipVerify)
 
+	for ctx.Err() == nil {
+		if !r.serveOnce(ctx, dialer, headers, signalURL) {
+			return
+		}
+	}
+}
+
+// prepareStart checks everything Start needs before it dials, returning the
+// headers and URL to dial with.
+func (r *AgentStreamRunner) prepareStart() (http.Header, string, error) {
+	headers, err := signalHeaders(r.creds)
+	if err != nil {
+		return nil, "", err
+	}
+	if r.keyErr != nil {
+		return nil, "", r.keyErr
+	}
 	if err := ValidateServerAddr(r.creds.ServerAddr); err != nil {
-		log.Printf("[AgentStream Error] %v; not connecting\n", err)
-		return
+		return nil, "", err
 	}
 
 	wsURL := r.creds.ServerAddr
@@ -134,40 +147,36 @@ func (r *AgentStreamRunner) Start(ctx context.Context) {
 	} else if strings.HasPrefix(wsURL, "http://") {
 		wsURL = "ws://" + wsURL[7:]
 	}
-	signalURL := fmt.Sprintf("%s/api/v1/sessions/%s/signal", strings.TrimRight(wsURL, "/"), r.creds.AgentID)
+	return headers, fmt.Sprintf("%s/api/v1/sessions/%s/signal", strings.TrimRight(wsURL, "/"), r.creds.AgentID), nil
+}
 
-	dialer := wsDialer(r.creds.ServerKeyPin, r.insecureSkipVerify)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			// The proof carries a timestamp and a single-use nonce, so it
-			// is rebuilt for every attempt rather than once: a reconnect
-			// would otherwise present a stale or already used one.
-			attempt := headers.Clone()
-			if err := connectProofHeaders(attempt, r.creds, AudienceSignal, time.Now()); err != nil {
-				log.Printf("[AgentStream Error] %v; not connecting\n", err)
-				return
-			}
-			ws, _, err := dialer.DialContext(ctx, signalURL, attempt)
-			if err != nil {
-				log.Printf("[AgentStream Error] Failed to connect to signaling WebSocket (%s): %v\n", signalURL, err)
-				time.Sleep(2 * time.Second)
-				continue
-			}
-
-			ws.SetReadLimit(10 * 1024 * 1024) // 10MB limit for fallback JPEG frames
-
-			log.Printf("[AgentStream] Connected to signaling channel for agent %s\n", r.creds.AgentID)
-			if err := r.Serve(ctx, wsSignalConn{ws}); errors.Is(err, errNoAgentID) {
-				log.Printf("[AgentStream Error] %v; not connecting\n", err)
-				return
-			}
-			time.Sleep(1 * time.Second)
-		}
+// serveOnce dials the signalling channel and serves it until it drops. It
+// reports false when Start must give up rather than reconnect.
+func (r *AgentStreamRunner) serveOnce(ctx context.Context, dialer *websocket.Dialer, headers http.Header, signalURL string) bool {
+	// The proof carries a timestamp and a single-use nonce, so it
+	// is rebuilt for every attempt rather than once: a reconnect
+	// would otherwise present a stale or already used one.
+	attempt := headers.Clone()
+	if err := connectProofHeaders(attempt, r.creds, AudienceSignal, time.Now()); err != nil {
+		log.Printf("[AgentStream Error] %v; not connecting\n", err)
+		return false
 	}
+	ws, _, err := dialer.DialContext(ctx, signalURL, attempt)
+	if err != nil {
+		log.Printf("[AgentStream Error] Failed to connect to signaling WebSocket (%s): %v\n", signalURL, err)
+		time.Sleep(2 * time.Second)
+		return true
+	}
+
+	ws.SetReadLimit(10 * 1024 * 1024) // 10MB limit for fallback JPEG frames
+
+	log.Printf("[AgentStream] Connected to signaling channel for agent %s\n", r.creds.AgentID)
+	if err := r.Serve(ctx, wsSignalConn{ws}); errors.Is(err, errNoAgentID) {
+		log.Printf("[AgentStream Error] %v; not connecting\n", err)
+		return false
+	}
+	time.Sleep(1 * time.Second)
+	return true
 }
 
 // errNoAgentToken is why Start refuses to dial without a credential.
