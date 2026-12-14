@@ -1,12 +1,12 @@
 module github.com/barahn/remotekit/signal/nostr
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/barahn/remotekit v0.6.0
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
-	github.com/gorilla/websocket v1.5.3
-	golang.org/x/crypto v0.58.0
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
+	golang.org/x/crypto v0.60.0
 )
 
 require (
@@ -34,8 +34,8 @@ require (
 	github.com/pion/turn/v5 v5.1.3 // indirect
 	github.com/pion/webrtc/v4 v4.2.26 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
 
