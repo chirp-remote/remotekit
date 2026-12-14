@@ -108,14 +108,14 @@ func initX11Driver() *x11Driver {
 	}
 
 	d := &x11Driver{
-		conn:          conn,
-		win:           win,
-		clipAtom:      internAtom(conn, "CLIPBOARD"),
-		primaryAtom:   internAtom(conn, "PRIMARY"),
-		utf8Atom:      internAtom(conn, "UTF8_STRING"),
-		stringAtom:    internAtom(conn, "STRING"),
-		textAtom:      internAtom(conn, "TEXT"),
-		plainAtom:     internAtom(conn, "text/plain"),
+		conn:           conn,
+		win:            win,
+		clipAtom:       internAtom(conn, "CLIPBOARD"),
+		primaryAtom:    internAtom(conn, "PRIMARY"),
+		utf8Atom:       internAtom(conn, "UTF8_STRING"),
+		stringAtom:     internAtom(conn, "STRING"),
+		textAtom:       internAtom(conn, "TEXT"),
+		plainAtom:      internAtom(conn, "text/plain"),
 		plainUtf8Atom:  internAtom(conn, "text/plain;charset=utf-8"),
 		targetsAtom:    internAtom(conn, "TARGETS"),
 		propAtom:       internAtom(conn, "BARAHN_CLIPBOARD_PROP"),
@@ -245,21 +245,61 @@ func (d *x11Driver) convertAndReadProperty(clipAtom, targetAtom, propAtom xproto
 	}
 }
 
+// clipboardOwner says who owns the CLIPBOARD selection, as far as the X server
+// will tell.
+type clipboardOwner int
+
+const (
+	ownerOther clipboardOwner = iota // another client, or unknown
+	ownerSelf
+	ownerNobody
+)
+
+func (d *x11Driver) clipboardOwner() clipboardOwner {
+	if d.conn == nil {
+		return ownerOther
+	}
+	reply, err := xproto.GetSelectionOwner(d.conn, d.clipAtom).Reply()
+	if err != nil {
+		return ownerOther
+	}
+	switch reply.Owner {
+	case d.win:
+		return ownerSelf
+	case 0:
+		return ownerNobody
+	}
+	return ownerOther
+}
+
+func (d *x11Driver) cachedText() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.text
+}
+
+func (d *x11Driver) cachedFiles() FileList {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.files
+}
+
+// requestSelection asks the selection's owner for it as target, on the
+// reader connection. Callers hold readerMu and have checked readerConn.
+func (d *x11Driver) requestSelection(target string) (string, error) {
+	propAtom := internAtom(d.readerConn, "BARAHN_TEMP_READ_PROP")
+	clipAtom := internAtom(d.readerConn, "CLIPBOARD")
+	return d.convertAndReadProperty(clipAtom, internAtom(d.readerConn, target), propAtom)
+}
+
 // GetText retrieves the current clipboard text.
 func (d *x11Driver) GetText() (string, error) {
 	// 1. Fast path: check if we are the current clipboard owner.
-	if d.conn != nil {
-		ownerReply, err := xproto.GetSelectionOwner(d.conn, d.clipAtom).Reply()
-		if err == nil {
-			if ownerReply.Owner == d.win {
-				d.mu.RLock()
-				defer d.mu.RUnlock()
-				return d.text, nil
-			}
-			if ownerReply.Owner == 0 {
-				return "", nil
-			}
-		}
+	switch d.clipboardOwner() {
+	case ownerSelf:
+		return d.cachedText(), nil
+	case ownerNobody:
+		return "", nil
 	}
 
 	// 2. Slow path: request the selection from external owner
@@ -267,23 +307,12 @@ func (d *x11Driver) GetText() (string, error) {
 	defer d.readerMu.Unlock()
 
 	if d.readerConn == nil {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-		return d.text, nil
+		return d.cachedText(), nil
 	}
-
-	propAtom := internAtom(d.readerConn, "BARAHN_TEMP_READ_PROP")
-	clipAtom := internAtom(d.readerConn, "CLIPBOARD")
-	utf8Atom := internAtom(d.readerConn, "UTF8_STRING")
-
-	res, err := d.convertAndReadProperty(clipAtom, utf8Atom, propAtom)
-	if err == nil && res != "" {
+	if res, err := d.requestSelection("UTF8_STRING"); err == nil && res != "" {
 		return res, nil
 	}
-
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.text, nil
+	return d.cachedText(), nil
 }
 
 // SetFiles sets the file list on X11 clipboard.
@@ -300,60 +329,104 @@ func (d *x11Driver) SetFiles(list FileList) error {
 
 // GetFiles retrieves file list from X11 clipboard.
 func (d *x11Driver) GetFiles() (FileList, error) {
-	if d.conn != nil {
-		ownerReply, err := xproto.GetSelectionOwner(d.conn, d.clipAtom).Reply()
-		if err == nil {
-			if ownerReply.Owner == d.win {
-				d.mu.RLock()
-				defer d.mu.RUnlock()
-				return d.files, nil
-			}
-			if ownerReply.Owner == 0 {
-				return FileList{}, nil
-			}
-		}
+	switch d.clipboardOwner() {
+	case ownerSelf:
+		return d.cachedFiles(), nil
+	case ownerNobody:
+		return FileList{}, nil
 	}
 
 	d.readerMu.Lock()
 	defer d.readerMu.Unlock()
 
 	if d.readerConn == nil {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-		return d.files, nil
+		return d.cachedFiles(), nil
 	}
-
-	propAtom := internAtom(d.readerConn, "BARAHN_TEMP_READ_PROP")
-	clipAtom := internAtom(d.readerConn, "CLIPBOARD")
-	gnomeAtom := internAtom(d.readerConn, "x-special/gnome-copied-files")
-
-	res, err := d.convertAndReadProperty(clipAtom, gnomeAtom, propAtom)
-	if err == nil && len(res) > 0 {
-		if fl, parseErr := DecodeGnomeCopiedFiles(res); parseErr == nil && len(fl.Files) > 0 {
-			return fl, nil
-		}
+	if fl, ok := d.readGnomeFiles(); ok {
+		return fl, nil
 	}
-
-	uriAtom := internAtom(d.readerConn, "text/uri-list")
-	res, err = d.convertAndReadProperty(clipAtom, uriAtom, propAtom)
-	if err == nil && len(res) > 0 {
-		files := DecodeURIList(res)
-		if len(files) > 0 {
-			return FileList{Files: files, Cut: false}, nil
-		}
+	if fl, ok := d.readURIList(); ok {
+		return fl, nil
 	}
-
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.files, nil
+	return d.cachedFiles(), nil
 }
 
-// NewManager returns the cross-platform Linux clipboard manager.
+// readGnomeFiles reads the selection as GNOME's copied-files format. Callers
+// hold readerMu.
+func (d *x11Driver) readGnomeFiles() (FileList, bool) {
+	res, err := d.requestSelection("x-special/gnome-copied-files")
+	if err != nil || len(res) == 0 {
+		return FileList{}, false
+	}
+	fl, parseErr := DecodeGnomeCopiedFiles(res)
+	return fl, parseErr == nil && len(fl.Files) > 0
+}
+
+// readURIList reads the selection as a text/uri-list. Callers hold readerMu.
+func (d *x11Driver) readURIList() (FileList, bool) {
+	res, err := d.requestSelection("text/uri-list")
+	if err != nil || len(res) == 0 {
+		return FileList{}, false
+	}
+	files := DecodeURIList(res)
+	return FileList{Files: files, Cut: false}, len(files) > 0
+}
+
 func NewManager() Manager {
 	driver := initX11Driver()
 	return &LinuxClipboard{
 		x11Driver: driver,
 	}
+}
+
+// clipboardTool is a command-line clipboard program: the arguments that make
+// it print the clipboard, and the ones that make it read it from stdin.
+type clipboardTool struct {
+	name      string
+	readArgs  []string
+	writeArgs []string
+}
+
+// Tried in order after the native X11 driver: Wayland, then the X11 CLIs.
+var clipboardTools = []clipboardTool{
+	{"wl-paste", []string{"--no-newline"}, nil},
+	{"xclip", []string{"-selection", "clipboard", "-o"}, []string{"-selection", "clipboard"}},
+	{"xsel", []string{"--clipboard", "--output"}, []string{"--clipboard", "--input"}},
+}
+
+// clipboardWriters is the same order as clipboardTools, with wl-copy writing
+// where wl-paste reads.
+var clipboardWriters = []clipboardTool{
+	{"wl-copy", nil, nil},
+	clipboardTools[1],
+	clipboardTools[2],
+}
+
+// readClipboardTool runs the tool and returns what it printed, if it is
+// installed and printed anything.
+func readClipboardTool(ctx context.Context, t clipboardTool) (string, bool) {
+	path, err := exec.LookPath(t.name)
+	if err != nil {
+		return "", false
+	}
+	cmd := exec.CommandContext(ctx, path, t.readArgs...) // #nosec G204 -- path resolved via exec.LookPath
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil || out.Len() == 0 {
+		return "", false
+	}
+	return out.String(), true
+}
+
+// writeClipboardTool feeds text to the tool, reporting whether it ran.
+func writeClipboardTool(ctx context.Context, t clipboardTool, text string) bool {
+	path, err := exec.LookPath(t.name)
+	if err != nil {
+		return false
+	}
+	cmd := exec.CommandContext(ctx, path, t.writeArgs...) // #nosec G204 -- path resolved via exec.LookPath
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run() == nil
 }
 
 func (lc *LinuxClipboard) GetText(ctx context.Context) (string, error) {
@@ -364,37 +437,14 @@ func (lc *LinuxClipboard) GetText(ctx context.Context) (string, error) {
 		}
 	}
 
-	// 2. Try wl-paste (Wayland)
-	if path, err := exec.LookPath("wl-paste"); err == nil {
-		cmd := exec.CommandContext(ctx, path, "--no-newline") // #nosec G204 -- path resolved via exec.LookPath
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		if err := cmd.Run(); err == nil && out.Len() > 0 {
-			return out.String(), nil
+	// 2. Try wl-paste (Wayland), then xclip and xsel (X11 CLI fallbacks)
+	for _, t := range clipboardTools {
+		if text, ok := readClipboardTool(ctx, t); ok {
+			return text, nil
 		}
 	}
 
-	// 3. Try xclip (X11 CLI fallback)
-	if path, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.CommandContext(ctx, path, "-selection", "clipboard", "-o") // #nosec G204 -- path resolved via exec.LookPath
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		if err := cmd.Run(); err == nil && out.Len() > 0 {
-			return out.String(), nil
-		}
-	}
-
-	// 4. Try xsel (X11 CLI fallback)
-	if path, err := exec.LookPath("xsel"); err == nil {
-		cmd := exec.CommandContext(ctx, path, "--clipboard", "--output") // #nosec G204 -- path resolved via exec.LookPath
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		if err := cmd.Run(); err == nil && out.Len() > 0 {
-			return out.String(), nil
-		}
-	}
-
-	// 5. Memory fallback
+	// 3. Memory fallback
 	lc.mu.RLock()
 	defer lc.mu.RUnlock()
 	return lc.memoryFallback, nil
@@ -412,33 +462,12 @@ func (lc *LinuxClipboard) SetText(ctx context.Context, text string) error {
 		}
 	}
 
-	// 2. Try wl-copy (Wayland)
-	if path, err := exec.LookPath("wl-copy"); err == nil {
-		cmd := exec.CommandContext(ctx, path) // #nosec G204 -- path resolved via exec.LookPath
-		cmd.Stdin = strings.NewReader(text)
-		if err := cmd.Run(); err == nil {
+	// 2. Try wl-copy (Wayland), then xclip and xsel (X11 CLI fallbacks)
+	for _, t := range clipboardWriters {
+		if writeClipboardTool(ctx, t, text) {
 			return nil
 		}
 	}
-
-	// 3. Try xclip (X11 CLI fallback)
-	if path, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.CommandContext(ctx, path, "-selection", "clipboard") // #nosec G204 -- path resolved via exec.LookPath
-		cmd.Stdin = strings.NewReader(text)
-		if err := cmd.Run(); err == nil {
-			return nil
-		}
-	}
-
-	// 4. Try xsel (X11 CLI fallback)
-	if path, err := exec.LookPath("xsel"); err == nil {
-		cmd := exec.CommandContext(ctx, path, "--clipboard", "--input") // #nosec G204 -- path resolved via exec.LookPath
-		cmd.Stdin = strings.NewReader(text)
-		if err := cmd.Run(); err == nil {
-			return nil
-		}
-	}
-
 	return nil
 }
 

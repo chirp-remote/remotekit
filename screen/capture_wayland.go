@@ -365,7 +365,6 @@ func registerHostPortal(ctx context.Context, obj dbusCaller, appID string, logf 
 	return nil
 }
 
-
 // awaitPortalResponse blocks until the portal answers the given Request with a
 // Response signal and returns its results.
 //
@@ -401,39 +400,13 @@ func (c *waylandCapturer) awaitPortalResponse(ctx context.Context, sigChan <-cha
 }
 
 func (c *waylandCapturer) initPortalSession(ctx context.Context) error {
-	// 1. Try GNOME Mutter native ScreenCast first (direct Mutter Monitor recording)
-	if err := c.initMutterSession(ctx); err == nil && c.nodeID > 0 {
-		c.sessionKind = "mutter"
-		c.logf("Mutter ScreenCast negotiated, node id %d", c.nodeID)
+	if c.tryMutterSession(ctx) {
 		return nil
-	} else if err != nil {
-		c.logf("Mutter ScreenCast unavailable (%v), falling through to xdg-desktop-portal", err)
-	} else {
-		c.logf("Mutter ScreenCast returned no node id, falling through to xdg-desktop-portal")
 	}
 
-	// initMutterSession sets c.session and c.isMutter as soon as CreateSession
-	// succeeds, before RecordMonitor and the node-id lookup that can still fail.
-	// Both fall-through paths above therefore arrive here with a live Mutter
-	// session on the compositor, and the portal path below overwrites c.session
-	// with its own handle - after which Stop() closes the portal session and
-	// never the Mutter one. GNOME Shell then holds that session, and its
-	// screen-capture grant, until this process exits. Close it before the
-	// handle is lost.
-	c.releaseMutterSession(ctx)
-
-	// 2. XDG Desktop Portal ScreenCast.
+	// XDG Desktop Portal ScreenCast.
 	obj := c.bus.Object(portalDest, dbus.ObjectPath(portalPath))
-
-	if c.config.AppID != "" {
-		cleanAppID := strings.TrimSuffix(c.config.AppID, ".desktop")
-		if c.config.DesktopFile != "" {
-			if err := ensureDesktopFile(cleanAppID, c.config.DesktopFile); err != nil {
-				c.logf("installing desktop file for %q: %v", cleanAppID, err)
-			}
-		}
-		_ = registerHostPortal(ctx, obj, cleanAppID, c.logf)
-	}
+	c.registerAppWithPortal(ctx, obj)
 
 	// Subscribe before the first call: the portal may answer before we would
 	// otherwise be listening.
@@ -454,22 +427,98 @@ func (c *waylandCapturer) initPortalSession(ctx context.Context) error {
 	c.bus.Signal(sigChan)
 	defer c.bus.RemoveSignal(sigChan)
 
-	tokenPrefix := sanitizeTokenPrefix(c.config.AppID)
-	token := func(prefix string) string {
-		return fmt.Sprintf("%s_%s_%d", tokenPrefix, prefix, time.Now().UnixNano())
+	p := &portalSession{c: c, obj: obj, sigChan: sigChan, tokenPrefix: sanitizeTokenPrefix(c.config.AppID)}
+	if err := p.createSession(ctx); err != nil {
+		return err
+	}
+	if err := p.selectSources(ctx); err != nil {
+		return err
+	}
+	if err := p.start(ctx); err != nil {
+		return err
+	}
+	return p.openPipeWireRemote(ctx)
+}
+
+// tryMutterSession tries GNOME Mutter's native ScreenCast first (direct
+// Mutter Monitor recording), reporting whether it produced a stream. When it
+// did not, no Mutter session is left open.
+func (c *waylandCapturer) tryMutterSession(ctx context.Context) bool {
+	err := c.initMutterSession(ctx)
+	if err == nil && c.nodeID > 0 {
+		c.sessionKind = "mutter"
+		c.logf("Mutter ScreenCast negotiated, node id %d", c.nodeID)
+		return true
+	}
+	if err != nil {
+		c.logf("Mutter ScreenCast unavailable (%v), falling through to xdg-desktop-portal", err)
+	} else {
+		c.logf("Mutter ScreenCast returned no node id, falling through to xdg-desktop-portal")
 	}
 
-	// 2a. CreateSession. The session handle comes back in the Response results.
-	var request dbus.ObjectPath
-	if err := obj.CallWithContext(ctx, portalScreenCast+".CreateSession", 0, map[string]dbus.Variant{
-		"session_handle_token": dbus.MakeVariant(token("session")),
-		"handle_token":         dbus.MakeVariant(token("create")),
-	}).Store(&request); err != nil {
-		return fmt.Errorf("CreateSession call failed: %w", err)
+	// initMutterSession sets c.session and c.isMutter as soon as CreateSession
+	// succeeds, before RecordMonitor and the node-id lookup that can still fail.
+	// Both fall-through paths above therefore arrive here with a live Mutter
+	// session on the compositor, and the portal path overwrites c.session
+	// with its own handle - after which Stop() closes the portal session and
+	// never the Mutter one. GNOME Shell then holds that session, and its
+	// screen-capture grant, until this process exits. Close it before the
+	// handle is lost.
+	c.releaseMutterSession(ctx)
+	return false
+}
+
+// registerAppWithPortal tells the portal which application is asking, so its
+// consent dialog can name it.
+func (c *waylandCapturer) registerAppWithPortal(ctx context.Context, obj dbus.BusObject) {
+	if c.config.AppID == "" {
+		return
 	}
-	results, err := c.awaitPortalResponse(ctx, sigChan, request)
+	cleanAppID := strings.TrimSuffix(c.config.AppID, ".desktop")
+	if c.config.DesktopFile != "" {
+		if err := ensureDesktopFile(cleanAppID, c.config.DesktopFile); err != nil {
+			c.logf("installing desktop file for %q: %v", cleanAppID, err)
+		}
+	}
+	_ = registerHostPortal(ctx, obj, cleanAppID, c.logf)
+}
+
+// portalSession is one run through the portal's ScreenCast calls, each of
+// which answers through a Response signal.
+type portalSession struct {
+	c           *waylandCapturer
+	obj         dbus.BusObject
+	sigChan     <-chan *dbus.Signal
+	tokenPrefix string
+}
+
+func (p *portalSession) token(prefix string) string {
+	return fmt.Sprintf("%s_%s_%d", p.tokenPrefix, prefix, time.Now().UnixNano())
+}
+
+// request makes one ScreenCast call and waits for its Response.
+func (p *portalSession) request(ctx context.Context, method string, args ...interface{}) (map[string]dbus.Variant, error) {
+	var request dbus.ObjectPath
+	if err := p.obj.CallWithContext(ctx, portalScreenCast+"."+method, 0, args...).Store(&request); err != nil {
+		return nil, fmt.Errorf("%s call failed: %w", method, err)
+	}
+	results, err := p.c.awaitPortalResponse(ctx, p.sigChan, request)
 	if err != nil {
-		return fmt.Errorf("CreateSession: %w", err)
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	return results, nil
+}
+
+// createSession gets the session handle, which comes back in the Response
+// results.
+func (p *portalSession) createSession(ctx context.Context) error {
+	c := p.c
+	results, err := p.request(ctx, "CreateSession", map[string]dbus.Variant{
+		"session_handle_token": dbus.MakeVariant(p.token("session")),
+		"handle_token":         dbus.MakeVariant(p.token("create")),
+	})
+	if err != nil {
+		return err
 	}
 	handle, ok := results["session_handle"].Value().(string)
 	if !ok || handle == "" {
@@ -479,35 +528,33 @@ func (c *waylandCapturer) initPortalSession(ctx context.Context) error {
 	c.isMutter = false
 	c.sessionKind = "portal"
 	c.logf("portal session created: %s", c.session)
+	return nil
+}
 
-	// 2b. SelectSources.
-	selectOptions := map[string]dbus.Variant{
+func (p *portalSession) selectSources(ctx context.Context) error {
+	options := map[string]dbus.Variant{
 		"types":        dbus.MakeVariant(uint32(1)), // Monitor
 		"multiple":     dbus.MakeVariant(false),
 		"cursor_mode":  dbus.MakeVariant(uint32(2)), // Embedded cursor
-		"handle_token": dbus.MakeVariant(token("sources")),
+		"handle_token": dbus.MakeVariant(p.token("sources")),
 	}
 	if tok := readRestoreToken(); tok != "" {
-		selectOptions["restore_token"] = dbus.MakeVariant(tok)
+		options["restore_token"] = dbus.MakeVariant(tok)
 	}
-	if err := obj.CallWithContext(ctx, portalScreenCast+".SelectSources", 0, c.session, selectOptions).Store(&request); err != nil {
-		return fmt.Errorf("SelectSources call failed: %w", err)
-	}
-	if _, err := c.awaitPortalResponse(ctx, sigChan, request); err != nil {
-		return fmt.Errorf("SelectSources: %w", err)
-	}
+	_, err := p.request(ctx, "SelectSources", p.c.session, options)
+	return err
+}
 
-	// 2c. Start. This is where the consent dialog appears, so it can block for
-	// as long as a person takes to answer.
+// start is where the consent dialog appears, so it can block for as long as a
+// person takes to answer.
+func (p *portalSession) start(ctx context.Context) error {
+	c := p.c
 	c.logf("portal Start called - waiting for the user to accept the screen-share dialog")
-	if err := obj.CallWithContext(ctx, portalScreenCast+".Start", 0, c.session, "", map[string]dbus.Variant{
-		"handle_token": dbus.MakeVariant(token("start")),
-	}).Store(&request); err != nil {
-		return fmt.Errorf("Start call failed: %w", err)
-	}
-	results, err = c.awaitPortalResponse(ctx, sigChan, request)
+	results, err := p.request(ctx, "Start", c.session, "", map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(p.token("start")),
+	})
 	if err != nil {
-		return fmt.Errorf("Start: %w", err)
+		return err
 	}
 	if streams, exists := results["streams"]; exists {
 		c.parseStreamsVariant(streams)
@@ -520,12 +567,16 @@ func (c *waylandCapturer) initPortalSession(ctx context.Context) error {
 	if c.nodeID == 0 {
 		return fmt.Errorf("Start returned no PipeWire node id")
 	}
+	return nil
+}
 
-	// 2d. OpenPipeWireRemote. The node id is only addressable on the restricted
-	// PipeWire connection this returns; on the session's default connection it
-	// does not exist, which is why pipewiresrc produced no buffers.
+// openPipeWireRemote gets the connection the node id is addressable on: on the
+// session's default connection it does not exist, which is why pipewiresrc
+// produced no buffers.
+func (p *portalSession) openPipeWireRemote(ctx context.Context) error {
+	c := p.c
 	var fd dbus.UnixFD
-	if err := obj.CallWithContext(ctx, portalScreenCast+".OpenPipeWireRemote", 0, c.session, map[string]dbus.Variant{}).Store(&fd); err != nil {
+	if err := p.obj.CallWithContext(ctx, portalScreenCast+".OpenPipeWireRemote", 0, c.session, map[string]dbus.Variant{}).Store(&fd); err != nil {
 		return fmt.Errorf("OpenPipeWireRemote call failed: %w", err)
 	}
 	c.pipewireFD = os.NewFile(uintptr(fd), "pipewire-remote")
@@ -533,7 +584,6 @@ func (c *waylandCapturer) initPortalSession(ctx context.Context) error {
 		return fmt.Errorf("OpenPipeWireRemote returned an unusable descriptor")
 	}
 	c.logf("portal negotiated: node id %d on a dedicated PipeWire fd", c.nodeID)
-
 	return nil
 }
 
@@ -670,44 +720,30 @@ func (c *waylandCapturer) initMutterSession(ctx context.Context) error {
 	return nil
 }
 
-func (c *waylandCapturer) streamLoop(ctx context.Context) {
-	defer c.closeFrames()
-	gstPath, err := exec.LookPath("gst-launch-1.0")
-	if err != nil {
-		c.logf("gst-launch-1.0 not found - no screen capture is possible (install gstreamer1.0-tools and gstreamer1.0-pipewire)")
-		return
-	}
-
-	// GStreamer pipeline to pull frames from PipeWire into raw RGBA stdout
-	var args []string
-	if c.pipewireFD != nil && c.nodeID > 0 {
+// gstreamerArgs is the pipeline that pulls frames from PipeWire into raw RGBA
+// on stdout.
+func (c *waylandCapturer) gstreamerArgs() []string {
+	source := []string{"pipewiresrc", "do-timestamp=true", "keepalive-time=1000"}
+	switch {
+	case c.pipewireFD != nil && c.nodeID > 0:
 		// ExtraFiles[0] lands as fd 3 in the child. The portal's node is only
 		// reachable on that connection, so both parts are required.
-		args = []string{
-			"-q",
-			"pipewiresrc", "fd=3", fmt.Sprintf("path=%d", c.nodeID), "do-timestamp=true", "keepalive-time=1000",
-			"!", "videoconvert",
-			"!", fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1", c.width, c.height, c.config.TargetFPS),
-			"!", "fdsink", "fd=1",
-		}
-	} else if c.nodeID > 0 {
-		args = []string{
-			"-q",
-			"pipewiresrc", fmt.Sprintf("target-object=%d", c.nodeID), "do-timestamp=true", "keepalive-time=1000",
-			"!", "videoconvert",
-			"!", fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1", c.width, c.height, c.config.TargetFPS),
-			"!", "fdsink", "fd=1",
-		}
-	} else {
-		args = []string{
-			"-q",
-			"pipewiresrc", "do-timestamp=true", "keepalive-time=1000",
-			"!", "videoconvert",
-			"!", fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1", c.width, c.height, c.config.TargetFPS),
-			"!", "fdsink", "fd=1",
-		}
+		source = []string{"pipewiresrc", "fd=3", fmt.Sprintf("path=%d", c.nodeID), "do-timestamp=true", "keepalive-time=1000"}
+	case c.nodeID > 0:
+		source = []string{"pipewiresrc", fmt.Sprintf("target-object=%d", c.nodeID), "do-timestamp=true", "keepalive-time=1000"}
 	}
+	args := append([]string{"-q"}, source...)
+	return append(args,
+		"!", "videoconvert",
+		"!", fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1", c.width, c.height, c.config.TargetFPS),
+		"!", "fdsink", "fd=1",
+	)
+}
 
+// startGStreamer launches the pipeline and returns its stdout. On failure it
+// has already fallen back to X11 (or closed the frames), and ok is false.
+func (c *waylandCapturer) startGStreamer(ctx context.Context, gstPath string) (stdout io.ReadCloser, ok bool) {
+	args := c.gstreamerArgs()
 	c.logf("starting GStreamer: %s %s", gstPath, strings.Join(args, " "))
 	cmd := exec.CommandContext(ctx, gstPath, args...) // #nosec G204 -- gstPath resolved via exec.LookPath
 	if c.pipewireFD != nil {
@@ -719,7 +755,7 @@ func (c *waylandCapturer) streamLoop(ctx context.Context) {
 		// Mid-stream: Start has already returned, so the closed frame channel
 		// is the only signal available to the consumer.
 		_ = c.fallbackToX11(ctx)
-		return
+		return nil, false
 	}
 
 	c.mu.Lock()
@@ -730,16 +766,34 @@ func (c *waylandCapturer) streamLoop(ctx context.Context) {
 	if err := cmd.Start(); err != nil {
 		c.logf("GStreamer failed to start: %v", err)
 		_ = c.fallbackToX11(ctx)
+		return nil, false
+	}
+	return stdout, true
+}
+
+func (c *waylandCapturer) streamLoop(ctx context.Context) {
+	defer c.closeFrames()
+	gstPath, err := exec.LookPath("gst-launch-1.0")
+	if err != nil {
+		c.logf("gst-launch-1.0 not found - no screen capture is possible (install gstreamer1.0-tools and gstreamer1.0-pipewire)")
 		return
 	}
+	stdout, ok := c.startGStreamer(ctx, gstPath)
+	if !ok {
+		return
+	}
+	c.pumpFrames(ctx, stdout)
+}
 
+// pumpFrames reads raw frames off the pipeline at the target rate until ctx
+// ends or the pipeline stops producing.
+func (c *waylandCapturer) pumpFrames(ctx context.Context, stdout io.Reader) {
 	frameSize := c.width * c.height * 4
 	bufReader := bufio.NewReaderSize(stdout, frameSize*2)
 	frameBuf := make([]byte, frameSize)
 	framesDelivered := 0
 
-	targetInterval := time.Second / time.Duration(c.config.TargetFPS)
-	ticker := time.NewTicker(targetInterval)
+	ticker := time.NewTicker(time.Second / time.Duration(c.config.TargetFPS))
 	defer ticker.Stop()
 
 	for {
@@ -747,8 +801,7 @@ func (c *waylandCapturer) streamLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, err := io.ReadFull(bufReader, frameBuf)
-			if err != nil {
+			if _, err := io.ReadFull(bufReader, frameBuf); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 					c.logf("GStreamer produced no frames (%v) after %d delivered - the PipeWire node was never readable", err, framesDelivered)
 					_ = c.fallbackToX11(ctx)
@@ -756,33 +809,35 @@ func (c *waylandCapturer) streamLoop(ctx context.Context) {
 				}
 				continue
 			}
-
 			if framesDelivered == 0 {
 				c.logf("first real frame received from PipeWire (%dx%d) - this is the live screen", c.width, c.height)
 			}
 			framesDelivered++
-
-			img := &image.RGBA{
-				Pix:    make([]byte, frameSize),
-				Stride: c.width * 4,
-				Rect:   image.Rect(0, 0, c.width, c.height),
-			}
-			copy(img.Pix, frameBuf)
-
-			frame := &Frame{
-				Image:        img,
-				Bounds:       img.Rect,
-				DisplayIndex: c.config.DisplayIndex,
-				CapturedAt:   time.Now(),
-				SequenceNum:  c.seqNum.Add(1),
-			}
-
-			select {
-			case c.frames <- frame:
-			default:
-				// Drop frame if consumer buffer is full
-			}
+			c.deliver(frameBuf)
 		}
+	}
+}
+
+// deliver copies the raw frame into a Frame and offers it to the consumer.
+func (c *waylandCapturer) deliver(raw []byte) {
+	img := &image.RGBA{
+		Pix:    make([]byte, len(raw)),
+		Stride: c.width * 4,
+		Rect:   image.Rect(0, 0, c.width, c.height),
+	}
+	copy(img.Pix, raw)
+
+	frame := &Frame{
+		Image:        img,
+		Bounds:       img.Rect,
+		DisplayIndex: c.config.DisplayIndex,
+		CapturedAt:   time.Now(),
+		SequenceNum:  c.seqNum.Add(1),
+	}
+	select {
+	case c.frames <- frame:
+	default:
+		// Drop frame if consumer buffer is full
 	}
 }
 
