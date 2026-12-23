@@ -67,9 +67,7 @@ dependency review run only while the `CODE_SCANNING` variable is set — see
 skipped required check counts as passing, so they enforce nothing there.
 
 `bypass_actors` is empty on every ruleset, on purpose: the rules bind
-administrators too. A workflow that needs to write to `main` — only
-`handoff.yml` does — commits through the GitHub API, which signs what it
-creates, rather than asking for a bypass.
+administrators too. No workflow writes to `main`.
 
 Release tags are protected separately: `refs/tags/v*.*.*` and
 `refs/tags/signal/nostr/v*.*.*` cannot be created over, moved or deleted once

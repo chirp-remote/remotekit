@@ -117,12 +117,8 @@ had been done:
    checks, no force push and no deletion. `docs/branching.md` records the
    rules and the approval policy behind them.
 
-   > **Nothing here pushes to a protected branch any more, and no ruleset
-   > grants a bypass.** `handoff.yml` was the one workflow that did; it now
-   > publishes the brief as a job summary instead of committing it, on a
-   > read-only token (see below). The `develop` ruleset that carried the only
-   > bypass was deleted with the branch, so `bypass_actors` is empty on every
-   > ruleset in this repository — the rules bind administrators too.
+   No workflow pushes to a protected branch, and `bypass_actors` is empty on
+   every ruleset in this repository: the rules bind administrators too.
 
 2. **Code security** — secret scanning with push protection (gitleaks in CI
    catches a secret before merge; push protection catches it before it reaches
@@ -136,23 +132,6 @@ had been done:
 4. **Tag protection** — applied, as the `tags` ruleset: `refs/tags/v*.*.*`
    blocks deletion and non-fast-forward, so a release tag cannot move after an
    SBOM has been published against it.
-
-## A note on `handoff.yml`
-
-It no longer holds a write token, and that is the point of its present shape.
-It ran on a write token because it committed the regenerated brief to a branch,
-which worked only while that branch was `develop` — a ruleset with no
-pull-request rule. Against `main` every commit is refused, and the two ways out
-were to grant the workflow a ruleset bypass or to stop writing the file. A
-bypass lifts the *whole* ruleset for that actor, the design hold included, so
-the file stopped being written: the block is published as the run's job summary
-and the token is read-only.
-
-What remains worth knowing: the script interpolates pull request titles — text
-anyone who can open a pull request controls — into Markdown. It escapes `|` for
-the table, and nothing else was verified here. The blast radius is now a job
-summary rather than a committed file, and the repository does not allow forks,
-which limits who can open one.
 
 ## When a gate fails
 

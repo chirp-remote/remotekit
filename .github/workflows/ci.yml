@@ -8,10 +8,6 @@ on:
     tags: [ 'v*.*.*' ]
   pull_request:
     branches: [ main ]
-  # A push made with GITHUB_TOKEN triggers no workflow, so a commit a workflow
-  # writes -- the handoff refresh on main -- would otherwise carry no checks.
-  # That workflow dispatches this one explicitly; the exemption for
-  # workflow_dispatch is what makes that possible.
   workflow_dispatch:
 
 concurrency:
