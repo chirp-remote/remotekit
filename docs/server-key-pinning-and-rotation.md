@@ -3,7 +3,7 @@
 **Status:** Accepted / Design Specified  
 **Related Issue:** [#69](https://github.com/chirp-remote/remotekit/issues/69)  
 **Parent Roadmap:** [Implementation Phases](implementation-phases.md) (Phase 0a)  
-**Companion Documents:** [Decentralised Signalling & Untrusted Control Plane](decentralised-signalling.md), [HANDOFF.md](../HANDOFF.md)  
+**Companion Documents:** [Decentralised Signalling & Untrusted Control Plane](decentralised-signalling.md)  
 **Target Packages:** `tunnel`, `stream`, `osinfo`
 
 ---
