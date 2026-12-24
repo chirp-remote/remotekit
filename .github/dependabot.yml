@@ -11,7 +11,7 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     commit-message:
-      prefix: deps
+      prefix: "build(deps)"
     groups:
       # pion's modules move together; one pull request, not a dozen.
       pion:
@@ -28,7 +28,7 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     commit-message:
-      prefix: deps
+      prefix: "build(deps)"
     ignore:
       - dependency-name: github.com/barahn/remotekit
     groups:
@@ -41,7 +41,7 @@ updates:
       interval: weekly
       day: monday
     commit-message:
-      prefix: ci
+      prefix: "ci(deps)"
     groups:
       codeql:
         patterns: [ "github/codeql-action/*" ]

@@ -1,0 +1,35 @@
+name: PR Title
+
+# Pull request titles start with a type: `type(scope): description`.
+# The title is read from the environment, never expanded into the script, and
+# nothing from the pull request is checked out.
+on:
+  pull_request:
+    types: [ opened, edited, reopened, synchronize ]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the title's type
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='feat|fix|docs|refactor|perf|test|build|ci|chore|style|revert'
+          pattern="^($types)(\([a-z0-9][a-z0-9./_,-]*\))?!?: [^[:space:]].*"
+          if [[ "$TITLE" =~ $pattern ]]; then
+            echo "The title follows the convention."
+            exit 0
+          fi
+          echo "::error::Start the title with a type, as in" \
+            "'fix(ui): keep the window open'. Types: ${types//|/, }." \
+            "Editing the title runs this check again."
+          exit 1
