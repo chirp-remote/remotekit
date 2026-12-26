@@ -201,7 +201,6 @@ if pin == "" {
    - Update `tunnel/tlspin.go` to enforce non-empty identity validation.
 3. **Downstream Adoption:**
    - **Chirp:** Uses `ServerIdentityKey` for self-hosted rendezvous relays and local control planes.
-   - **Barahn:** Enterprise fleet deployment utilizes custom CA pools (`CustomRootCA`) for corporate TLS proxies while validating the platform identity key.
 
 ---
 
