@@ -94,6 +94,10 @@ proprietary code alike. What it asks:
 Adding another MPL-2.0 dependency is allowed by the list, but should be
 deliberate: each one extends the obligations above.
 
+## Language
+
+Code, comments, docs, commits, issues and pull requests are written in English.
+
 ## Issue and pull request titles
 
 Every title follows `type(scope): description`. The scope is optional, in lower

@@ -57,7 +57,7 @@ through the same steps.
      for anything breaking;
    - the exact commands.
 
-   Then ask the maintainer: *"Posso criar e publicar a tag vX.Y.Z?"* Nothing
+   Then ask the maintainer: *"May I create and publish the tag vX.Y.Z?"* Nothing
    is tagged without that yes.
 2. **Check `main` at the commit to tag:** CI green there, and locally clean:
 
