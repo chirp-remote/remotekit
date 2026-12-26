@@ -152,13 +152,10 @@ The value of a relay network is **rendezvous when the control plane is
 unreachable or untrusted** — a bootstrap and fallback path, not the primary
 one.
 
-Which yields the product conclusion. For the Barahn platform — proprietary,
-fleet, enterprise — a central control plane is not a defect, it is the product:
-audit, RBAC, compliance. For Chirp — on-demand support, AGPL — decentralisation
-is genuinely valuable: a technician and a user who both have the app can
-connect with no server at all. **The relay path belongs to Chirp first.**
+For on-demand support, as in Chirp, decentralisation is genuinely valuable: a
+technician and a user who both have the app can connect with no server at all.
 `remotekit`'s job is narrower: make the signalling path swappable, and decline
-to choose for either product.
+to choose for its consumers.
 
 ## 8. Three findings that stand independently
 

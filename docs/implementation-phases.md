@@ -433,6 +433,3 @@ authentication (#71).
 
 * **Chirp (AGPL-3.0 - On-Demand Support):**
   - Directly benefits from Phase 2 and Phase 3: enables serverless, peer-to-peer ad-hoc technician connections using relays or local discovery without hosting infrastructure.
-* **Barahn (Proprietary - Enterprise Fleet):**
-  - Retains its central control plane for RBAC, compliance logging, and device presence.
-  - Benefits immediately from Phase 0 and Phase 1: protects customer infrastructure against compromise of the control plane server by ensuring end-to-end payload encryption and cryptographic consent enforcement.

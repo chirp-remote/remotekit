@@ -156,9 +156,7 @@ Existing `*webrtc.PeerSession` trivially implements `DataTransport` via a lightw
 
 1. **Chirp (AGPL-3.0 - On-Demand Linux Support):**
    - Directly benefits from QUIC/WireGuard transport: eliminates STUN/TURN latency and packet overhead for Linux technician-to-client sessions.
-2. **Barahn (Enterprise Remote Access):**
-   - Retains WebRTC for browser viewers (HTML5/WebAssembly console) while allowing native agents and relays to use QUIC for headless background streaming.
-3. **Transition Path:**
+2. **Transition Path:**
    - Step 1: Formalize `DataTransport` interface in `stream/transport.go`.
    - Step 2: Wrap `webrtc.PeerSession` behind the interface in `stream/runner.go` with zero regression.
    - Step 3: Implement `transport/quic` in a separate module under Phase 3.
