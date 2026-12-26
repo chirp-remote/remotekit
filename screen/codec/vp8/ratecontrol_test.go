@@ -88,11 +88,11 @@ func TestRateControlHitsItsTarget(t *testing.T) {
 			qiLast = enc.qi
 
 			measured := float64(interBits) * 30 / float64(frames-1)
-			label := "perfil de tela LIGADO (ZEROMV)"
+			label := "screen profile ON (ZEROMV)"
 			if !prof {
-				label = "perfil DESLIGADO (busca de movimento)"
+				label = "screen profile OFF (motion search)"
 			}
-			fmt.Printf("alvo %4.1f Mbps  %-38s medido %7.2f Mbps  (qi %d -> %d)\n",
+			fmt.Printf("target %4.1f Mbps  %-38s measured %7.2f Mbps  (qi %d -> %d)\n",
 				float64(target)/1e6, label, measured/1e6, qiFirst, qiLast)
 
 			// Full-frame scrolling is the hardest case this encoder faces, and
@@ -102,7 +102,7 @@ func TestRateControlHitsItsTarget(t *testing.T) {
 			// controller moves the quantiser and cuts the rate substantially,
 			// not that it hits a number it has no means to hit.
 			if !prof && measured > float64(target)*4.0 {
-				t.Errorf("alvo %d bps, medido %.0f bps: o controlador nao esta agindo", target, measured)
+				t.Errorf("target %d bps, measured %.0f bps: the controller is not acting", target, measured)
 			}
 		}
 	}
